@@ -591,27 +591,18 @@ window was started during this verification.
 
 ## Reading the Documentation
 
-The documentation revision was checked by generating and rendering all nine
-SVG diagrams locally, inspecting the rendered figures, and checking 288
-displayed plus 354 inline mathematical expressions. The rendered SVGs had
-no clipped or overlapping text labels in the 1200-pixel-wide previews.
-Application source and requirements were verified unchanged against the
-current commit; the figure generator is separate from the runtime programs.
-These checks establish rendering and the inspected code/documentation
-correspondence, not experimental validation or parameter identifiability.
+README.md contains the equations and all nine diagrams directly in Markdown.
+There are no separate image files, image directory, or diagram-generation
+program. GitHub renders its LaTeX mathematics and Mermaid diagrams; a local
+preview needs support for those two formats. A raw text editor shows their
+source. The diagrams state the series/parallel topology, strain compatibility,
+recruitment condition, rupture-exposure condition, and loss of path stress.
 
-README.md uses LaTeX mathematics and nine mechanical/calculation SVG diagrams
-in figures/. Keep figures/ alongside the README to
-display its schematics; it is not required for fitting or simulation.
-The drawings show physical components, strain compatibility, rupture
-exposure and loss of transmitted stress, not only component names.
-Use GitHub's rendered Markdown or a local preview with support for images
-and mathematics. A raw text editor shows equation source and image links.
-
-figures/Draw.py regenerates the SVGs using the existing Matplotlib dependency.
-It is an optional documentation generator, not another analysis entry point.
-It reads no CSV or workbook, performs no fit, and changes only the named
-documentation images. All original experimental data remain untouched.
+Diagram rendering and mathematical syntax are checked separately from
+application behavior. Such checks are not experimental validation,
+parameter-identifiability evidence, or a production refit. Application
+source, requirements, and original experimental data are unchanged by this
+documentation-only correction.
 
 ## Documentation and Software References
 

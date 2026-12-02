@@ -8,15 +8,3 @@
 !/requirements.txt
 !/README.md
 !/HowToRun.md
-!/figures/
-/figures/*
-!/figures/Draw.py
-!/figures/Maxwell.svg
-!/figures/Parallel.svg
-!/figures/Network.svg
-!/figures/Rupture.svg
-!/figures/LoadSharing.svg
-!/figures/Secants.svg
-!/figures/Fitting.svg
-!/figures/Evaluation.svg
-!/figures/SlopeLoss.svg

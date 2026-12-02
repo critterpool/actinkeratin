@@ -130,7 +130,12 @@ displacement. A 30 kPa bound on $K_j$ is not a 30 kPa cap on branch stress.
 
 A spring and a dashpot in series carry the same stress. Their strains add.
 
-![Maxwell spring and dashpot in series, with equal element stress and additive elastic and viscous strains](figures/Maxwell.svg)
+~~~mermaid
+flowchart LR
+    L["Left end of path"] --- S["Spring modulus K_j<br/>σ_M,j = K_j ε_e,j"]
+    S --- D["Dashpot viscosity η_j<br/>σ_M,j = η_j dε_d,j/dt"]
+    D --- R["Right end of path<br/>ε - c_j = ε_e,j + ε_d,j"]
+~~~
 
 **Figure 1. Series equilibrium and strain compatibility.** $K_j$ relates
 elastic spring strain to stress; $\eta_j$ relates dashpot strain rate to the
@@ -148,7 +153,14 @@ In this limiting calculation, disabling rupture means setting the separate
 spring's $k_{0,a}$ and every Maxwell path's $k_{0,j}$ to zero. Holding
 positive rupture parameters fixed during fitting does not disable rupture.
 
-![Standard linear solid with one parallel elastic spring and one series spring-dashpot path between the same rigid grips](figures/Parallel.svg)
+~~~mermaid
+flowchart LR
+    L["Fixed rigid grip"] --- A["Separate spring<br/>σ_a = K_a ε"]
+    A --- R["Moving rigid grip<br/>u = ℓ_0 ε"]
+    L --- S["Maxwell spring<br/>σ_M,1 = K_1 ε_e,1"]
+    S --- D["Series dashpot<br/>σ_M,1 = η_1 dε_d,1/dt"]
+    D --- R
+~~~
 
 **Figure 2. Parallel compatibility.** Both complete paths experience the
 same grip-to-grip strain. The Maxwell spring and dashpot divide that path's
@@ -162,7 +174,17 @@ That is **not** the topology of an individual Maxwell branch in this code.
 
 ### Full Recruited, Breakable Model
 
-![Full strain-controlled network with one separate spring, initially active actin-associated Maxwell paths and delayed keratin-associated Maxwell paths](figures/Network.svg)
+~~~mermaid
+flowchart LR
+    L["Common fixed grip"] --- A["Separate elastic path<br/>Spring modulus K_a"]
+    A ---|"Transmitted stress b_a K_a ε"| R["Common moving grip<br/>ε = imposed rate × time"]
+    L --- AS["Each actin-associated spring<br/>K_j; zero slack c_j = 0"]
+    AS --- AD["Series dashpot η_j<br/>Active from strain zero"]
+    AD ---|"Transmitted stress b_j σ_M,j"| R
+    L --- KS["Each keratin-associated spring<br/>K_j; positive slack c_j"]
+    KS --- KD["Series dashpot η_j<br/>Tension only if ε - ε_d,j > c_j"]
+    KD ---|"Transmitted stress b_j σ_M,j"| R
+~~~
 
 **Figure 3. Constructed model and stress contributions.** Each colored row
 represents a set of independently parameterized Maxwell paths, not one shared
@@ -429,7 +451,12 @@ not use that mode. The exact constant-rate interval probability
 $1-e^{-k_{\mathrm{off}}\Delta t}$ appears as a diagnostic in the threshold
 simulation; it is not the discrete-mode Bernoulli update.
 
-![One-path mechanical sequence showing the explicit slack inequality, Maxwell stress evolution, accumulated Bell-type rupture exposure and irreversible loss of transmitted stress](figures/Rupture.svg)
+~~~mermaid
+flowchart TD
+    S["Initially slack path: b_j = 1<br/>ε - ε_d,j ≤ c_j<br/>Stress = 0; exposure H_j = 0"]
+    S -->|"ε - ε_d,j > c_j"| T["Recruited intact path: b_j = 1<br/>Maxwell stress evolves with K_j and η_j<br/>H_j increases by k_off,j × recruited duration"]
+    T -->|"H_j ≥ h_j; h_j = -ln U_j, drawn once per path"| B["Irreversible rupture: b_j becomes 0<br/>Transmitted branch stress b_j σ_M,j = 0<br/>All subsequent contributions remain zero"]
+~~~
 
 **Figure 4. Recruitment is a strain-compatibility condition; rupture is an
 accumulated-rate condition.** During an initially slack interval,
@@ -471,7 +498,12 @@ paths. Their constitutive stresses continue to follow their own strain
 history and relaxation equations. Force-controlled redistribution would
 require a different boundary-condition calculation.
 
-![A Maxwell path opening under fixed instantaneous grip separation, with unchanged surviving path strains and a reduction in total reaction stress](figures/LoadSharing.svg)
+~~~mermaid
+flowchart LR
+    P["Immediately before removal<br/>Path j intact: b_j = 1<br/>Total stress σ⁻ includes σ_M,j⁻"]
+    P -->|"Path j ruptures at the same imposed strain"| N["Immediately after removal<br/>Path j broken: b_j = 0<br/>Total stress σ⁺ = σ⁻ - σ_M,j⁻"]
+    N --> C["Other intact paths<br/>Keep the same instantaneous strain<br/>No redistributed stress is added"]
+~~~
 
 **Figure 5. Stress loss at fixed instantaneous strain.** For removal of a
 single Maxwell path $j$, with no simultaneous additional break,
@@ -869,7 +901,14 @@ discourages relaxation times below the experimental time scale.
 
 ### Complete Analysis
 
-![Measured stress-strain features determine the parallel network, material and rupture parameters are optimized independently, and explicit peak and failure conditions determine acceptance](figures/Fitting.svg)
+~~~mermaid
+flowchart TD
+    D["Measured curve: L-offset slope changes and raw stress drops<br/>Recruitments = positive local maxima<br/>Rupture targets = retained negative minima or drops"]
+    D --> N["Construct one separate spring<br/>Keratin count = recruitment count<br/>Actin count = max of 1 and breaks minus recruitments minus 1"]
+    N --> P["Fit each path independently<br/>Vary modulus, viscosity and rupture-rate parameters<br/>Keep counts and recruitment strains fixed"]
+    P --> Q["After the search, require<br/>Peak stress and strain errors ≤ 10% each<br/>Spring broken; intact Maxwell count ≤ 1; finite R² > 0"]
+    Q --> F["If all paths broke, also require<br/>Failure strain = 90-115% of measured peak strain<br/>Maximum earlier stress within 10% of measured peak stress"]
+~~~
 
 **Figure 6. Measured features determine the network structure; optimization
 determines its material and rupture parameters.** The count equations are
@@ -888,7 +927,14 @@ Detailed paths and failure files are specified in HowToRun.md.
 
 ### One Objective Evaluation
 
-![One trial evaluation uses recruited time intervals, the Maxwell stress update, stress-dependent rupture exposure, the sum over intact paths, and the explicitly weighted least-squares objective](figures/Evaluation.svg)
+~~~mermaid
+flowchart TD
+    T["Advance the common imposed strain<br/>Elapsed time Δt = Δε / imposed rate<br/>Calculate each path's recruited portion Δt_a,j"]
+    T --> M["Integrate each active Maxwell path<br/>dσ_M,j/dt + K_j σ_M,j / η_j = K_j dε/dt<br/>Separate spring stress = K_a ε"]
+    M --> H["For intact paths, add rupture exposure<br/>H_j ← H_j + k_0,j exp(|σ_M,j| / σ_c,j) Δt_a,j<br/>The separate spring uses its own parameters and full Δt"]
+    H --> R["Remove every path for which H ≥ h<br/>Keep each broken-path indicator at zero<br/>Sum only intact-path stresses"]
+    R --> C["Interpolate total stress to measured strains<br/>Evaluate each defined weighted discrepancy r_i<br/>Least-squares cost = one-half the sum of r_i squared"]
+~~~
 
 **Figure 7. Mechanical calculation within one trial parameter evaluation.**
 The strain increment is $\Delta\varepsilon$ and its duration is
@@ -2409,7 +2455,15 @@ $$
 The symbol $L$ is the number of measured-point index steps from the center
 point to each endpoint used in the slope calculation.
 
-![Two secant stress-strain slopes using measured indices k minus L, k and k plus L, with explicit slope formulas and potentially unequal strain intervals](figures/Secants.svg)
+~~~mermaid
+flowchart LR
+    A["Measured index k-L<br/>Strain ε_k-L; stress σ_k-L"]
+    B["Measured index k<br/>Strain ε_k; stress σ_k"]
+    C["Measured index k+L<br/>Strain ε_k+L; stress σ_k+L"]
+    A -->|"Left secant S_k⁻ = stress increase / strain increase"| B
+    B -->|"Right secant S_k⁺ = stress increase / strain increase"| C
+    B --> D["Secant stiffness change<br/>ΔS_k = S_k⁺ - S_k⁻<br/>Not a second derivative"]
+~~~
 
 **Figure 8. Secant-slope construction.** The left and right slopes have
 units of kPa because engineering strain is dimensionless. Their difference
@@ -2633,7 +2687,12 @@ loss of slope.
 
 The decision path is:
 
-![All three smooth slope-loss selection conditions and the explicit weight-30 mean slope-change discrepancy; centers failing any condition add no such residual](figures/SlopeLoss.svg)
+~~~mermaid
+flowchart TD
+    C{"At centers i-1, i, i+1:<br/>At least two measured ΔS values negative;<br/>their mean strictly negative;<br/>center farther than three median positive strain spacings from every rupture target?"}
+    C -->|"All three conditions satisfied"| Y["Append the smooth slope-loss residual<br/>30 × simulated-minus-measured mean ΔS<br/>divided by the defined stiffness scale"]
+    C -->|"Any condition not satisfied"| N["Append no smooth slope-loss term at this center<br/>Keep other residuals and mechanical equations unchanged"]
+~~~
 
 **Figure 9. Exact selection of smooth slope-loss residuals.** The stiffness
 scale is $\max(\sigma_{\mathrm{scale}}/\varepsilon_{\mathrm{scale}},10^{-12}~\mathrm{kPa})$.
@@ -4441,8 +4500,8 @@ L_optimization_study branch.
 
 The documentation revision changes no application code, parameter value,
 detector, residual, measured data, or acceptance condition. It replaces the
-former component-name boxes with conventional spring/dashpot schematics,
-shows rupture as an irreversible open load path, and states every depicted
+former vague diagram labels with self-contained mechanical diagrams,
+shows rupture as irreversible loss of a load path, and states every depicted
 recruitment/rupture condition mathematically. The figures are original
 drawings of the implemented equations, not reproduced experimental figures.
 
@@ -4457,11 +4516,10 @@ The common reference-area interpretation of path stresses and absence of
 finite-strain area/kinematic updates are also stated explicitly as modeling
 assumptions and limitations, not represented as experimental findings.
 
-The figures/ directory contains only documentation drawings and their
-Matplotlib generator Draw.py. Neither fitter.py nor simulator.py imports
-it. The Git allowlist includes only the named SVGs and generator; other
-local data, output, and files remain ignored. Draw.py reads no experimental
-data and performs no fit. It uses symbolic/geometric illustrations only.
+All diagrams are embedded directly in this Markdown file. There is no
+separate image directory or diagram-generation script. The Git allowlist
+retains only the two application programs, requirements, the two Markdown
+documents and .gitignore; local data, output and other additions stay ignored.
 
 Reproduction commands, tested dependency versions, file formats, and
 operating instructions are isolated in [HowToRun.md](HowToRun.md).
