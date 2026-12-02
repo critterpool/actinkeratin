@@ -1,0 +1,10 @@
+# Keep local data, results, environments, and other additions out of Git.
+# New repository files must be explicitly allowed below.
+/*
+
+!/.gitignore
+!/fitter.py
+!/simulator.py
+!/requirements.txt
+!/README.md
+!/HowToRun.md
