@@ -13,6 +13,20 @@ branch construction, optimization, acceptance checks, and output writing are
 integrated into fitter.py. There is no separate study.py and no circular
 import between analysis programs.
 
+The mechanical calculation imposes a grip separation, computes the tensile
+stress carried by each intact spring-Maxwell path, and removes a path from
+the transmitted stress after its stress-dependent rupture exposure reaches
+its assigned rupture value. A measured upward slope change sets one delayed
+recruitment strain; a measured downward event supplies a rupture-alignment
+target. These measured features select the model structure and fitting
+targets. They do not directly break simulated branches.
+
+**Three quantities must not be conflated:** recruitment strain $c_j$ is a
+kinematic slack parameter; rupture stress scale $\sigma_{c,j}$ controls how
+rapidly the rupture rate grows with stress; rupture exposure value $h_j$ is
+dimensionless and is compared with the time integral of that rate. None is
+a fitted universal critical stress at which every branch must break.
+
 ## Contents
 
 - [Scope and Assumptions](#scope-and-assumptions)
@@ -47,7 +61,7 @@ import between analysis programs.
    progressive high-strain keratin loading [1]; they do not establish the
    branch-allocation rule used here.
 5. Each path is either intact or irreversibly broken. Broken paths contribute
-   zero measured stress. There is no healing or gradual surviving-bond
+   zero calculated reaction stress. There is no healing or gradual surviving-bond
    multiplier within an intact path.
 6. The rupture law is a stress-based, Bell-type phenomenological law [3].
    A path's constitutive stress is used directly. No cross-sectional area,
@@ -64,6 +78,16 @@ import between analysis programs.
 10. The default fit uses a fixed random seed for rupture thresholds.
     Repeating one parameter vector reproduces its simulated events; it is
     not an average over independent realizations.
+11. The summed path stresses must be interpreted on one common specimen
+    reference-area normalization. They are effective contributions to the
+    measured total stress, not independently known stresses inside individual
+    filaments of unknown cross-section. The code sums these contributions
+    directly and contains no fitted filament-area fractions.
+12. Engineering strain is used even for large extensions. The code does not
+    implement finite-strain tensor kinematics, evolving specimen area, or a
+    conversion between nominal and Cauchy stress. The linear spring and
+    dashpot laws are therefore phenomenological branch laws; good agreement
+    with a large-strain curve does not establish finite-strain material validity.
 
 Implementation authority: the equations below correspond to the current
 functions in fitter.py and simulator.py. References motivate established
@@ -89,6 +113,15 @@ such rather than attributed to the papers.
 | $\sigma_{c,a},\sigma_{c,j}$ | Rupture stress scales | kPa |
 | $\tau_j=\eta_j/K_j$ | Maxwell relaxation time | s |
 | $H_j$ | Accumulated rupture exposure | dimensionless |
+| $h_j=-\ln U_j$ | Assigned rupture exposure value for path $j$; $U_j$ is drawn once from the uniform distribution | dimensionless |
+| $\mathcal A,\mathcal K$ | Index sets of zero-slack actin-associated and positive-slack keratin-associated Maxwell paths | index sets |
+
+The subscript $a$ identifies the separate elastic spring; $j$ identifies any
+Maxwell path. Superscripts $n,n+1$ identify consecutive simulation steps;
+$-,+$ identify immediately before and after the removal of a ruptured path
+at the same imposed strain. The code name elastic.K0 denotes $K_a$; a
+subscript 0 in a historical code field must not be interpreted as proof that
+only one initially active Maxwell branch exists.
 
 The term "stiffness" here denotes a stress-strain modulus, not a force per
 displacement. A 30 kPa bound on $K_j$ is not a 30 kPa cap on branch stress.
@@ -97,52 +130,50 @@ displacement. A 30 kPa bound on $K_j$ is not a 30 kPa cap on branch stress.
 
 A spring and a dashpot in series carry the same stress. Their strains add.
 
-~~~mermaid
-flowchart LR
-    A["Left terminal"] --- K["Spring: K_j"]
-    K --- V["Dashpot: eta_j"]
-    V --- B["Right terminal"]
-~~~
+![Maxwell spring and dashpot in series, with equal element stress and additive elastic and viscous strains](figures/Maxwell.svg)
+
+**Figure 1. Series equilibrium and strain compatibility.** $K_j$ relates
+elastic spring strain to stress; $\eta_j$ relates dashpot strain rate to the
+same stress. The slack $c_j$ is first subtracted from the imposed branch
+strain. The remaining strain is divided between the spring and dashpot,
+not applied independently in full to both elements. This is the classical
+Maxwell topology [7], implemented in simulator.advance_branch_states.
 
 ### Standard Linear Solid and Generalized Maxwell Model
 
 A spring in parallel with one zero-slack Maxwell branch is a standard linear
 solid when rupture is disabled. Additional zero-slack Maxwell branches form a
 generalized Maxwell response. These are limiting cases of the full model [7].
+In this limiting calculation, disabling rupture means setting the separate
+spring's $k_{0,a}$ and every Maxwell path's $k_{0,j}$ to zero. Holding
+positive rupture parameters fixed during fitting does not disable rupture.
 
-~~~mermaid
-flowchart LR
-    L["Common left terminal"] --- S["Separate spring: K_a"]
-    S --- R["Common right terminal"]
-    L --- K["Maxwell spring: K_1"]
-    K --- V["Dashpot: eta_1"]
-    V --- R
-~~~
+![Standard linear solid with one parallel elastic spring and one series spring-dashpot path between the same rigid grips](figures/Parallel.svg)
+
+**Figure 2. Parallel compatibility.** Both complete paths experience the
+same grip-to-grip strain. The Maxwell spring and dashpot divide that path's
+strain internally. Their stresses are not equal to the stress in the separate
+spring; the two path stresses add. This figure shows the intact, zero-slack
+limiting case, not the full rupturing network. Its relaxation modulus is
+derived below and agrees with standard linear viscoelasticity [7].
 
 A Kelvin-Voigt element would place a spring and dashpot directly in parallel.
 That is **not** the topology of an individual Maxwell branch in this code.
 
 ### Full Recruited, Breakable Model
 
-~~~mermaid
-flowchart LR
-    L["Common imposed strain"] --- A["Separate spring: K_a"]
-    A --- BA["Intact state: b_a"]
-    BA --- R["Sum surviving path stresses"]
-    L --- AK["Actin-associated spring: K_j"]
-    AK --- AV["Dashpot: eta_j"]
-    AV --- AB["Intact state: b_j"]
-    AB --- R
-    L --- C["Slack threshold: c_j"]
-    C --- KK["Keratin-associated spring: K_j"]
-    KK --- KV["Dashpot: eta_j"]
-    KV --- KB["Intact state: b_j"]
-    KB --- R
-~~~
+![Full strain-controlled network with one separate spring, initially active actin-associated Maxwell paths and delayed keratin-associated Maxwell paths](figures/Network.svg)
 
-The actin and keratin rows represent sets of independently parameterized
-Maxwell paths, not a single shared path. The slack node denotes the
-tension-activation condition; it is not an additional fitted spring.
+**Figure 3. Constructed model and stress contributions.** Each colored row
+represents a set of independently parameterized Maxwell paths, not one shared
+spring or dashpot for the entire molecular family. Each intact path carries
+its own stress under the common imposed strain. A keratin-associated path
+begins carrying tension only after its slack is taken up. The slack is a
+kinematic condition, not an additional series spring. The factors $b_a,b_j$
+remove ruptured paths from the sum; they are not fractional damage inside
+an intact spring. The actin/keratin assignments and event-count rule are
+project assumptions motivated by recruited-network behavior [1], not a
+molecular identification established by the schematic.
 
 ## Constitutive Derivations
 
@@ -266,8 +297,10 @@ post-rupture surviving load. The default target is $\sigma$, not $\Gamma$.
 
 ### Activation Condition
 
-The strain available to the branch spring is
-$\varepsilon-\varepsilon_{d,j}$. A slack branch is active when
+Subtracting dashpot strain from total branch strain gives
+$\varepsilon-\varepsilon_{d,j}$. Of that remainder, $c_j$ takes up slack;
+only $\varepsilon-\varepsilon_{d,j}-c_j$ stretches the Maxwell spring.
+A positive-slack branch carries tensile stress when
 
 $$
 \varepsilon-\varepsilon_{d,j}>c_j.
@@ -275,6 +308,11 @@ $$
 
 Zero-slack branches are treated as active from the start. At zero imposed
 strain, their initial stress remains zero: activity does not imply prestress.
+For an initially slack path under the implemented monotonic loading, both
+stress and dashpot strain remain zero until recruitment, so its first
+recruitment occurs at $\varepsilon=c_j$. The strict inequality determines
+the first positive tensile extension; reaching equality does not create a
+finite stress jump.
 
 The default strain grid has step $\Delta\varepsilon=0.002$, with a possible
 shorter final step. Under constant rate,
@@ -349,7 +387,10 @@ $$
 H_j(t)=\int_{t_{\mathrm{rec},j}}^t k_{\mathrm{off},j}(s)\,ds.
 $$
 
-The usual survival equation $\dot{S}_j=-k_{\mathrm{off},j}S_j$, $S_j(0)=1$,
+Here exposure is **cumulative hazard**: the dimensionless integral of a rate
+with units $\mathrm{s}^{-1}$. It is neither strain, stress, elapsed time alone,
+nor an accumulated elastic-energy criterion. The usual survival equation
+$\dot{S}_j=-k_{\mathrm{off},j}S_j$, $S_j(0)=1$,
 has solution $S_j=e^{-H_j}$. Inverse-transform sampling gives a unit-exponential
 threshold
 
@@ -359,7 +400,12 @@ h_j=-\ln U_j,\qquad
 b_j=\mathbf{1}_{H_j<h_j}.
 $$
 
-The default simulation draws these thresholds once with seed 1. Each step
+The default simulation draws one $h_j$ for each Maxwell path and one $h_a$
+for the separate spring, once per simulation with seed 1. They are generally
+different between paths and are held unchanged during that simulation.
+Reusing the seed and branch order reuses the same draws across parameter
+evaluations. It does not assign a common critical stress to the network.
+Each step
 uses the end-of-step rate:
 
 $$
@@ -383,17 +429,38 @@ not use that mode. The exact constant-rate interval probability
 $1-e^{-k_{\mathrm{off}}\Delta t}$ appears as a diagnostic in the threshold
 simulation; it is not the discrete-mode Bernoulli update.
 
-~~~mermaid
-stateDiagram-v2
-    [*] --> Slack
-    Slack --> IntactLoaded: Recruitment condition reached
-    IntactLoaded --> IntactLoaded: Update stress and exposure
-    IntactLoaded --> Broken: Exposure crosses fixed threshold
-    Broken --> Broken: Contribution stays zero
-~~~
+![One-path mechanical sequence showing the explicit slack inequality, Maxwell stress evolution, accumulated Bell-type rupture exposure and irreversible loss of transmitted stress](figures/Rupture.svg)
+
+**Figure 4. Recruitment is a strain-compatibility condition; rupture is an
+accumulated-rate condition.** During an initially slack interval,
+$\Delta t_{a,j}=0$, so no rupture exposure is accumulated. After recruitment,
+the spring stores elastic strain and the dashpot evolves according to
+$\dot\varepsilon_{d,j}=\sigma_{M,j}/\eta_j$. The end-of-step path stress sets
+the Bell-type rupture rate. When $H_j^{n+1}\ge h_j$, the intact state changes
+irreversibly from 1 to 0 and the branch contributes no transmitted stress
+at that step or any later step. An increased stress raises the rate; it does
+not by itself satisfy an instantaneous critical-stress failure test.
+
+For example, at a constant path stress $\sigma_*$ after recruitment, the
+continuous-time law would give
+
+$$
+H_j(t)=k_{0,j}e^{|\sigma_*|/\sigma_{c,j}}(t-t_{\mathrm{rec},j}),
+\qquad
+t_{b,j}-t_{\mathrm{rec},j}
+=\frac{h_j}{k_{0,j}e^{|\sigma_*|/\sigma_{c,j}}}.
+$$
+
+This analytical constant-stress limit explains the role of exposure; it is
+not an additional loading mode implemented by the constant-strain-rate
+simulator. The default simulator records rupture at a step endpoint rather
+than interpolating this continuous-time crossing within the step.
 
 Initially active paths enter the loaded state at zero strain. The spring has
 no slack stage.
+After rupture, the code still advances an unmasked constitutive state solely
+to calculate the reported counterfactual $\Gamma$. That diagnostic state does
+not restore a physical connection or carry stress in the fitted response.
 
 ### What Is Shared After a Break
 
@@ -403,6 +470,26 @@ There is no operation that divides its released load among the surviving
 paths. Their constitutive stresses continue to follow their own strain
 history and relaxation equations. Force-controlled redistribution would
 require a different boundary-condition calculation.
+
+![A Maxwell path opening under fixed instantaneous grip separation, with unchanged surviving path strains and a reduction in total reaction stress](figures/LoadSharing.svg)
+
+**Figure 5. Stress loss at fixed instantaneous strain.** For removal of a
+single Maxwell path $j$, with no simultaneous additional break,
+
+$$
+\varepsilon^+=\varepsilon^-,\qquad
+\sigma_{M,r}^{+}=\sigma_{M,r}^{-}\quad(r\ne j),\qquad
+\sigma^+=\sigma^- -\sigma_{M,j}^{-}.
+$$
+
+The superscripts compare removal at the same strain, not consecutive
+loading steps: the remaining paths can subsequently gain or relax stress
+as loading continues. Simultaneous breaks subtract the sum of their path
+stresses, and rupture of the separate spring subtracts $K_a\varepsilon$.
+The simulator does not solve a force-controlled re-equilibration problem.
+Its finite recorded step also contains the strain increment before rupture,
+so the difference between two sampled total stresses need not equal only
+the negative stress of the removed path.
 
 Complete failure requires the spring and every Maxwell path to have broken.
 The fitting acceptance rule can also allow the spring to be broken with at
@@ -686,9 +773,16 @@ $K=6~\mathrm{kPa}$ and $\eta=20~\mathrm{kPa\,s}$, divided equally among the
 initially active branches. Initial slack-branch values are
 $K=30~\mathrm{kPa}$ and $\eta=30~\mathrm{kPa\,s}$.
 Rupture guesses fall back to the seed's fracture parameters.
-Supplied Maxwell seeds contribute group totals/medians as implemented in
-params_with_recruitment_strains. Bounds and data-driven alternative starts
-are then applied.
+For supplied zero-slack Maxwell seeds, sum their moduli and viscosities and
+divide each total by the newly constructed actin-associated count. Copy the
+first supplied zero-slack branch's two rupture parameters to every initially
+active branch. For supplied positive-slack seeds, use the separate medians
+of their moduli, viscosities, zero-stress rupture rates, and rupture stress
+scales for each newly constructed keratin-associated branch. Recruitment
+strains still come from measured events, not the seed's former slack list.
+These rules are implemented in params_with_recruitment_strains; subsequent
+starting-guess calculations and the stated parameter bounds can alter these
+initial numerical values before least-squares iteration begins.
 
 Equal initial values or division of an aggregate response are starting
 assumptions only. All branches are fitted independently; none is constrained
@@ -722,7 +816,8 @@ $$
 
 When available, it bounds stiffnesses in addition to global bounds.
 Each Maxwell modulus has a global upper bound of 30 kPa; the separate spring
-has a global upper bound of $10^4$ kPa. These are per-parameter bounds, not
+has a global upper bound of $10^4$ kPa. The adjacent-slope cap is floored at
+$10^{-8}$ kPa and is omitted if no finite positive slopes exist. These are per-parameter bounds, not
 a physical identification of a filament modulus or total tangent stiffness.
 
 | Fitted parameter | Global interval before trace-specific restrictions |
@@ -734,9 +829,13 @@ a physical identification of a filament modulus or total tangent stiffness.
 | $\sigma_c$ for spring/initially active paths | $10^{-4}$ to $10^2$ kPa |
 | $\sigma_c$ for slack paths | Lower bound raised to $10^{-3}$ kPa |
 
-Rupture stress scales also receive the implemented experimental-peak upper
-bound, with lower-bound protection. These bounds are hypotheses about the
-fitting search space, not universal physical constants.
+For a finite positive experimental peak stress, a rupture stress-scale
+upper bound is the smaller of 100 kPa and the larger of that peak stress
+and the applicable stress-scale lower bound. Without a positive peak stress,
+this experimental-peak restriction is omitted. At the end of bound assembly,
+fit_bounds replaces a lower bound by the upper bound if the former would
+otherwise exceed the latter. These exact search-space restrictions are
+numerical hypotheses, not physical limits established by the cited papers.
 
 Define the branch-active time scale
 
@@ -770,27 +869,17 @@ discourages relaxation times below the experimental time scale.
 
 ### Complete Analysis
 
-~~~mermaid
-flowchart TD
-    G["CSV picker and output-folder picker"] --> R["Read and validate measurements"]
-    R --> C["Correct stress; baseline; optional peak clipping"]
-    C --> V["GUI condition selection; optional class and rupture filtering"]
-    V --> A["Record inclusion and exclusion audit"]
-    A --> D["Detect recruitments and break targets for selected L"]
-    D --> B["Construct exact actin, keratin, and spring list"]
-    B --> N["Generate independent parameter names and bounds"]
-    N --> I["Construct data-driven and alternative starting guesses"]
-    I --> O["Bounded least-squares search"]
-    O --> S["Simulate stress and path rupture"]
-    S --> E["Interpolate to measurements and assemble residual vector"]
-    E --> O
-    O --> Q{"Acceptance checks"}
-    Q -->|"Rejected; permitted retries remain"| I
-    Q -->|"Accepted"| W["Save parameters, predictions, events, plots, diagnostics"]
-    Q -->|"No acceptable candidate"| F["Save failure diagnostics; continue to next fit"]
-    W --> NEXT["Next L or experimental curve"]
-    F --> NEXT
-~~~
+![Measured stress-strain features determine the parallel network, material and rupture parameters are optimized independently, and explicit peak and failure conditions determine acceptance](figures/Fitting.svg)
+
+**Figure 6. Measured features determine the network structure; optimization
+determines its material and rupture parameters.** The count equations are
+$N_{\mathcal K}=N_{\mathrm{up}}$ and
+$N_{\mathcal A}=\max(1,N_{\mathrm{down}}-N_{\mathrm{up}}-1)$, with one
+additional spring. The complete-failure limits are a strain between 90% and
+115% of measured peak strain and a maximum pre-failure stress within 10% of
+measured peak stress. The full acceptance conditions and retry limits are
+derived below. A least-squares stopping condition is not, by itself, physical
+acceptance of the calculated curve.
 
 The files selected through the GUI need not be inside this repository.
 Outputs are written beneath the selected output directory, organized by
@@ -799,14 +888,15 @@ Detailed paths and failure files are specified in HowToRun.md.
 
 ### One Objective Evaluation
 
-~~~mermaid
-flowchart LR
-    X["Encoded positive parameters"] --> P["Decode and rebuild supplied branch list"]
-    P --> M["simulate_mean_field"]
-    M --> Y["Surviving stress on measured strains"]
-    Y --> RS["Stress, shape, event, time-scale, and failure residuals"]
-    RS --> J["One fixed-length residual vector"]
-~~~
+![One trial evaluation uses recruited time intervals, the Maxwell stress update, stress-dependent rupture exposure, the sum over intact paths, and the explicitly weighted least-squares objective](figures/Evaluation.svg)
+
+**Figure 7. Mechanical calculation within one trial parameter evaluation.**
+The strain increment is $\Delta\varepsilon$ and its duration is
+$\Delta t=\Delta\varepsilon/\dot\varepsilon$. Recruitment, stress evolution,
+and rupture removal use the equations in Figures 3-4; the optimizer does
+not substitute a different mechanical model for different starting guesses.
+Every trial returns the same number of discrepancy terms for the same
+experimental curve and event lists.
 
 The optimizer minimizes
 
@@ -873,8 +963,18 @@ C
 \sum_i r_i^2,
 $$
 
-where each $r_i$ is one residual term. The final accepted fit must satisfy
-the residual minimization and the after-fit quality checks described below.
+where each $r_i$ is one weighted, nondimensional discrepancy or penalty.
+The optimizer seeks to reduce this sum; it does not guarantee its global
+minimum. A computed curve is saved as an accepted stress fit only after the
+separate quantitative checks below pass. A penalty is not an additional
+force, stress contribution, or constitutive law.
+
+Unless a term defines a different scale explicitly, the pointwise stress
+scale is $\max_m|\sigma_{\mathrm{exp},m}|$, floored at $10^{-12}$ kPa,
+and the peak-strain scale is
+$\max(|\varepsilon_{\mathrm{peak,exp}}|,\Delta\varepsilon,10^{-12})$.
+Numerical denominator floors prevent division by zero; they are not
+experimentally established stress or strain resolution limits.
 
 #### Stress Residual
 
@@ -1097,8 +1197,8 @@ $$
 #### Active Total Stiffness Residual
 
 When `fitter.py` supplies a branch list, the fitter also discourages the sum of
-currently load-bearing stiffnesses from becoming much larger than the measured
-positive loading slopes. This is a fitting residual only; it does not change
+intact, recruited spring moduli above 1.5 times the 95th percentile of
+positive measured L-offset loading slopes. This is a fitting residual only; it does not change
 the spring law, Maxwell law, slack rule, or rupture law.
 
 For one experimental strain point $m$, define the active total stiffness:
@@ -1207,9 +1307,10 @@ r_{\mathrm{overshoot},m}
 \right).
 $$
 
-This term prevents an early artificial simulated peak before the experimental
-rupture point. Mechanically, it keeps the fitted loading path from storing and
-releasing too much branch stress before the measured failure strain.
+This term adds cost whenever the simulated total stress exceeds the measured
+peak stress before 90% of measured peak strain. It can discourage such an
+overshoot; it does not make it mathematically impossible. No elastic-energy
+balance or fracture-energy criterion is calculated by this penalty.
 
 #### Initial Loading Overshoot Residual
 
@@ -1450,10 +1551,14 @@ step scale:
 
 $$
 \Delta t_{\min}
-=
-\text{time step associated with the experimental strain spacing used by the fit}.
+=\max\left(\frac{t_{\max}-t_{\min}}{N_t-1},10^{-12}~\mathrm{s}\right).
 $$
 
+Here $N_t$ is the number of finite retained time measurements. If there are
+fewer than two values or their span is nonpositive, use
+$\max(\Delta\varepsilon/\max(|\dot\varepsilon|,10^{-12}~\mathrm{s}^{-1}),10^{-12}~\mathrm{s})$.
+This is a mean time interval inferred from the retained time span, not the
+smallest observed interval despite the historical subscript min.
 No penalty is applied while:
 
 $$
@@ -1881,7 +1986,13 @@ the time that branch was available to affect the measured curve.
 
 #### Slope Residual
 
-The fitter compares the local stress-strain slopes:
+The fitter compares stress-strain derivatives estimated on the sorted,
+unique measured strain grid. Both measured and interpolated simulated
+stresses are differentiated with numpy.gradient, then their derivatives
+are averaged with a uniform odd window
+$w=\max(3,\min(9,2\lfloor N/25\rfloor+1))$, reduced to the available array
+length if needed. Endpoints are padded by repeating their edge values.
+Let the resulting averaged derivatives be denoted by the derivatives below:
 
 $$
 r_{\mathrm{slope},m}
@@ -1908,11 +2019,21 @@ K_{\mathrm{slope}}
 \right).
 $$
 
-This term pushes the fitted curve toward the measured local shape.
+This term penalizes differences between those averaged derivatives. The
+90th-percentile derivative scale is floored at $10^{-12}$ kPa. The moving
+average is used only for derivative-based calculations; the stress fitting
+target remains the unsmoothed retained measurements.
 
 #### Branch-Break And Recruitment Targets
 
-The measured local slope is:
+Two different measured-feature calculations are present. The branch-count
+calculation uses the unsmoothed $L$-offset secants defined in Detection and
+Branch Construction. An auxiliary residual calculation uses gradients and
+averaged gradients. Its thresholds and purpose are stated here so the two
+must not be read as one interchangeable detector.
+
+For the auxiliary calculation, let $S_m$ denote the moving-average-filtered
+gradient, with the window and endpoint convention defined in Slope Residual:
 
 $$
 S_m
@@ -1930,29 +2051,42 @@ $$
 S_{m+1}-S_m.
 $$
 
-A large negative $\Delta S_m$ marks a measured stiffness-loss region. The
-fitter uses that strain as a branch-break target:
+For negative changes, a downward auxiliary target is retained when
+$-\Delta S_m\ge\max(P_{75}(-\Delta S\mid\Delta S<0),0.05K_g)$.
+For positive changes, use
+$\Delta S_m\ge\max(P_{75}(\Delta S\mid\Delta S>0),0.05K_g)$.
+Here $P_{75}$ is the 75th percentile of the specified positive magnitudes
+and $K_g=\max(P_{90}(|S|),10^{-12}~\mathrm{kPa})$.
+An empty positive or negative set contributes no targets of that sign.
+The downward auxiliary target is placed at the adjacent strain midpoint:
 
 $$
 \varepsilon_{\mathrm{break},j}
-\approx
-\varepsilon_m.
+=\frac{\varepsilon_m+\varepsilon_{m+1}}{2}.
 $$
 
-A large positive $\Delta S_m$ marks a measured stiffness-gain region. The
-fitter uses that strain as a recruitment target:
+A positive auxiliary target is placed at the same midpoint:
 
 $$
 \varepsilon_{\mathrm{recruit},j}
-\approx
-\varepsilon_m.
+=\frac{\varepsilon_m+\varepsilon_{m+1}}{2}.
 $$
 
-For downward-slope targets, the fitter also compares the measured local stress
-loss with the simulated stress drop near branch-break events.
+Auxiliary targets closer than
+$\max(5\Delta\varepsilon,0.02\max(\varepsilon_{\max}-\varepsilon_{\min},\Delta\varepsilon))$
+are merged by replacing the preceding target by the mean of that target and
+the incoming one. At least eight unique measured strain points are required
+for this auxiliary calculation. It does not determine the branch counts.
 
-`fitter.py` passes an additional merged break-target list to the fitter. The
-list comes from two separate detectors.
+If a nonempty merged $L$-based break list is supplied, the auxiliary nearest
+rupture/recruitment timing residuals are not added. If that list is empty,
+they use weight 6 and the nearest simulated Maxwell rupture or recruitment,
+respectively. The auxiliary stress-drop comparison remains present when
+auxiliary downward targets exist, with weight 4. These are fitting
+discrepancies, not instructions to break a branch directly.
+
+The primary, merged $L$-based rupture-target list comes from the following
+two unsmoothed calculations and is the list used for branch allocation.
 
 The first detector uses the slope change computed from points $i-L$, $i$,
 and $i+L$:
@@ -1962,7 +2096,13 @@ $$
 $$
 
 A downward index $i$ enters the break-target list when at least two of the
-next three checked slope changes are negative:
+next three checked slope changes are negative **and** its slope change is
+a negative local minimum:
+
+$$
+\Delta S_i<0,\qquad \Delta S_i\le\Delta S_{i-1},\qquad
+\Delta S_i<\Delta S_{i+1}.
+$$
 
 $$
 \#\left\{
@@ -2269,17 +2409,13 @@ $$
 The symbol $L$ is the number of measured-point index steps from the center
 point to each endpoint used in the slope calculation.
 
-```mermaid
-flowchart LR
-    A["point k-L<br/>strain epsilon_(k-L)<br/>stress sigma_(k-L)"]
-    B["center point k<br/>strain epsilon_k<br/>stress sigma_k"]
-    C["point k+L<br/>strain epsilon_(k+L)<br/>stress sigma_(k+L)"]
-    D["Delta S_k = S_k^+ - S_k^-"]
+![Two secant stress-strain slopes using measured indices k minus L, k and k plus L, with explicit slope formulas and potentially unequal strain intervals](figures/Secants.svg)
 
-    A -- "left slope S_k^-<br/>(point k-L to point k)" --> B
-    B -- "right slope S_k^+<br/>(point k to point k+L)" --> C
-    B --> D
-```
+**Figure 8. Secant-slope construction.** The left and right slopes have
+units of kPa because engineering strain is dimensionless. Their difference
+measures a change in secant stiffness; it is not divided by a strain interval
+and therefore is not a second derivative. The drawing illustrates geometry
+only and contains no experimental or fitted data.
 
 A negative value means the right-side slope is lower than the left-side slope:
 
@@ -2317,17 +2453,10 @@ $$
 \Delta S_{i+1}.
 $$
 
-```mermaid
-flowchart LR
-    A["center i-1<br/>Delta S_(i-1)"]
-    B["center i<br/>Delta S_i"]
-    C["center i+1<br/>Delta S_(i+1)"]
-    D["accept smooth-relaxation center<br/>when at least 2 of 3 are negative"]
-
-    A --> D
-    B --> D
-    C --> D
-```
+The three-center neighborhood is symmetric about $i$. It differs from the
+forward offsets $i,i+1,i+2$ used to retain a downward event in the rupture
+target detector. The symmetric neighborhood below is used only to choose
+where the smooth slope-loss residual is evaluated.
 
 The measured curve must satisfy:
 
@@ -2475,7 +2604,7 @@ The residual is:
 $$
 r_{\mathrm{smooth},i}
 =
-10
+30
 \frac{
 \overline{\Delta S}_{\mathrm{sim},i}
 -
@@ -2504,25 +2633,17 @@ loss of slope.
 
 The decision path is:
 
-```mermaid
-flowchart TD
-    A["checked center i"]
-    B["compute Delta S_(i-1), Delta S_i, Delta S_(i+1)<br/>using points k-L, k, and k+L"]
-    C{"at least 2 of 3<br/>measured Delta S values are negative?"}
-    D{"average measured<br/>Delta S is negative?"}
-    E{"center strain within<br/>3 median spacings of<br/>a visible break target?"}
-    F["add smooth-relaxation residual"]
-    G["skip smooth-relaxation residual"]
+![All three smooth slope-loss selection conditions and the explicit weight-30 mean slope-change discrepancy; centers failing any condition add no such residual](figures/SlopeLoss.svg)
 
-    A --> B
-    B --> C
-    C -- "no" --> G
-    C -- "yes" --> D
-    D -- "no" --> G
-    D -- "yes" --> E
-    E -- "yes" --> G
-    E -- "no" --> F
-```
+**Figure 9. Exact selection of smooth slope-loss residuals.** The stiffness
+scale is $\max(\sigma_{\mathrm{scale}}/\varepsilon_{\mathrm{scale}},10^{-12}~\mathrm{kPa})$.
+If there are no detected rupture targets, the distance test excludes no
+centers. If the measured spacing scale cannot be computed, the code excludes
+only centers within an absolute strain tolerance of $10^{-12}$ of a target.
+The coefficient is **30**, the value of SMOOTH_RELAXATION_WEIGHT in the
+current fitter, not 10. This documentation correction changes no residual
+calculation. A decrease in measured secant slope is not by itself evidence
+that a particular filament relaxed or ruptured.
 
 This is a fitter-only term. It does not change the Maxwell equation, the
 branch recruitment rule, the branch break rule, or any simulator mechanics.
@@ -2654,8 +2775,8 @@ $$
 \max\mathcal{B}.
 $$
 
-The corresponding stress is the simulated stress immediately before that
-latest break:
+For the near-complete case just defined, the corresponding stress is the
+last sampled simulated stress strictly before that latest break:
 
 $$
 \sigma_{\mathrm{fail,fit}}
@@ -2671,6 +2792,21 @@ the post-drop value. This is only a fitter residual definition. It does not
 declare that the material physically failed at the effective point, and it does
 not change the simulator mechanics.
 
+For **literal complete failure**, the implemented stress definition is
+different:
+
+$$
+\sigma_{\mathrm{fail,fit}}
+=\max_{\varepsilon_n<\varepsilon_{\mathrm{failure,sim}}}\sigma_n.
+$$
+
+It is the maximum over all preceding simulated samples, not necessarily
+the value immediately before the final path ruptures. The code function
+stress_before_complete_failure uses this maximum. The distinction matters
+when an earlier stress peak precedes final rupture. It is retained here as
+a documented implementation behavior, not silently replaced by a different
+failure criterion.
+
 If literal complete failure is not reached and either $B_a\ne1$ or $U_b>1$,
 there is no effective break point. In that case the fitter keeps the hard
 missing-failure stress penalty:
@@ -2679,8 +2815,13 @@ $$
 r_{\sigma_{\mathrm{before\ failure}}}=100.
 $$
 
-This keeps the missing-failure pressure active when only an isolated branch
-break has occurred.
+This adds a fixed residual of 100 when too many paths remain intact; it is
+not a pressure or force applied to the material. In the same missing-failure
+case, the failure-strain residual uses the last simulated strain instead of
+an event strain. The simulation extends to
+$\varepsilon_{\max}+\max(0.15\varepsilon_{\max},5\Delta\varepsilon)$,
+where $\varepsilon_{\max}$ is the largest retained measured strain, floored
+at $\Delta\varepsilon$ for this calculation.
 
 The failure-strain residual is:
 
@@ -2730,8 +2871,8 @@ $$
 1.15\,\varepsilon_{\mathrm{peak,exp}}.
 $$
 
-When literal complete failure exists, the accepted stress-before-failure window
-is:
+When literal complete failure exists, the accepted **maximum pre-failure
+stress** window is:
 
 $$
 0.90\,\sigma_{\mathrm{peak,exp}}
@@ -3074,8 +3215,8 @@ $$
 0.15.
 $$
 
-If complete failure is reached, the stress immediately before complete failure
-must also satisfy:
+If complete failure is reached, the maximum stress over sampled strains
+strictly before complete failure must also satisfy:
 
 $$
 \left|
@@ -3744,8 +3885,8 @@ $$
 \right).
 $$
 
-Here $\sigma_{\mathrm{peak,exp}}$ is the experimental peak stress. For the
-non-slacked Maxwell branch:
+Here $\sigma_{\mathrm{peak,exp}}$ is the experimental peak stress. For every
+initially active Maxwell branch, the initialization floor is:
 
 $$
 \sigma_{c,0,\min}
@@ -3755,14 +3896,15 @@ $$
 \right|.
 $$
 
-For recruited Maxwell branches:
+The subscript 0 above is historical notation for any path in $\mathcal A$,
+not an assumption that there is exactly one. For recruited Maxwell branches:
 
 $$
 \sigma_{c,j,\min}
 =
 10^{-3},
 \qquad
-j\ge1.
+j\in\mathcal K.
 $$
 
 The simulator advances the rupture counter for branch $j$ using:
@@ -3772,11 +3914,12 @@ C_j
 \leftarrow
 C_j
 +
-k_{\mathrm{off},j}\Delta t,
+k_{\mathrm{off},j}\Delta t_{a,j},
 $$
 
-where $C_j$ is the rupture counter of Maxwell branch $j$, and
-$\Delta t$ is the time step. The rupture rate of Maxwell branch $j$ is:
+where $C_j$ denotes the same cumulative hazard as $H_j$ in the mechanical
+derivation, and $\Delta t_{a,j}$ is only the recruited portion of the step.
+The rupture rate of Maxwell branch $j$ is:
 
 $$
 k_{\mathrm{off},j}
@@ -3800,9 +3943,9 @@ C_j
 C_{j,\mathrm{break}},
 $$
 
-where $C_{j,\mathrm{break}}$ is the deterministic rupture threshold assigned
-to branch $j$ from the simulator seed. The starting guess approximates the
-counter accumulated from recruitment to the starting target break strain as:
+where $C_{j,\mathrm{break}}$ is a unit-exponential exposure value, not a
+critical stress. The starting-guess routine approximates the integrated
+stress-dependent factor from recruitment to the assigned trial break strain:
 
 $$
 I_j
@@ -3834,10 +3977,22 @@ I_j
 }.
 $$
 
-This makes the initial branch-specific rupture parameters consistent with the
-branch's recruitment strain, assigned starting break strain, starting stiffness,
-starting viscosity, and deterministic rupture threshold. It changes only the
-initial optimizer vector.
+This calculation estimates a rate that would reach the initializer's assigned
+exposure value at its trial break strain, subject to bound clipping and
+integration error. It changes only the starting parameter vector, not the
+rupture law or measured stress.
+
+**Existing initialization-index mismatch.** The current
+apply_branch_specific_rupture_start draws $M$ exposure values for $M$ Maxwell
+branches and uses element $j$ of that array for zero-based branch index $j$.
+simulate_mean_field instead draws $M+1$ values, reserves the first for the
+separate spring, and uses element $j+1$ for that Maxwell branch. Consequently
+the initial rate calculation generally uses a different exposure draw from
+the one that the simulator subsequently assigns to that branch. A predicted
+starting rupture strain is therefore not guaranteed to equal its assigned
+target, even before optimization. This source-code discrepancy is recorded
+explicitly; no simulator or initialization code is changed by this
+documentation revision.
 
 Some log labels identify the starting guess that was tried. For example,
 `sharp stress rupture 5` and `sharp stress rupture 10` are not mechanical
@@ -3889,11 +4044,20 @@ $$
 B_a+B_b=0,
 $$
 
-the corrected start uses a much larger $k_0$ and a smaller $\sigma_c$ so
-that branch breakage can occur inside the loading time.
+the next starting guess uses, before bound clipping,
+$k_0^{\mathrm{start}}=\max(50k_0,0.25/t_p)$ and
+$\sigma_c^{\mathrm{start}}=\min(0.5\sigma_c,
+\max(\sigma_{\mathrm{peak,exp}}/6,10^{-4}~\mathrm{kPa}))$,
+where $t_p$ is the loading time to the measured peak, floored at $10^{-8}$ s.
+These changes increase rupture rates at a given tensile stress; they do not
+guarantee a rupture event or alter the measured curve.
 
-If some branches break but the branch-failure gate fails, the gentle corrected
-start uses:
+Let $q_B=(B_a+B_b)/B_{\mathrm{total}}$. The nonnegative lateness measure is
+$s_{\mathrm{late}}=\operatorname{clip}(e_f,0,1)$ if the signed relative
+complete-failure strain error $e_f$ is finite; otherwise it is
+$\operatorname{clip}(\max(s_B,1-q_B),0,1)$.
+If some branches break but the spring/remaining-Maxwell acceptance condition
+fails, the first rupture-rate adjustment uses:
 
 $$
 k_{0,\mathrm{start}}
@@ -3916,7 +4080,8 @@ $$
 }.
 $$
 
-The stronger corrected start uses:
+The alternative adjustment increases the zero-stress rate more and reduces
+the rupture stress scale more, using:
 
 $$
 k_{0,\mathrm{start}}
@@ -3990,7 +4155,8 @@ $$
 $$
 
 When a rejected fit already passes the branch-failure gate and $R^2$, but
-misses one of the peak or complete-failure limits by only a small amount, the
+misses a peak or complete-failure error limit by at most 0.03 in normalized
+error, the
 fitter creates a near-pass continuation. The final acceptance rules are not
 relaxed. The continuation only gives the same fitted parameter set more
 optimizer evaluations.
@@ -4063,8 +4229,12 @@ acceptance rules are still unchanged.
 
 ### Stop Rule
 
-The command-line value `--max-nfev` is the maximum number of residual
-evaluations allowed for one fit.
+The command-line value `--max-nfev` supplies SciPy's residual-evaluation limit
+for **one normal starting guess**, not a total limit for one experimental
+curve, all starting guesses, or the whole run. Permitted continuation runs
+use the stated multipliers. Finite-difference Jacobian evaluations are not
+included in SciPy's reported nfev count [8]; the application can therefore
+make more actual residual-function calls than the nfev limit.
 
 Within one starting guess, the fitter watches the least-squares cost:
 
@@ -4081,8 +4251,11 @@ $$
 10^{-5}
 $$
 
-as a fraction of the previous best cost for $25$ optimizer callback calls in
-a row, that starting guess is eligible for stagnation stopping. The fitter does
+using the exact normalized improvement
+$(C_{\mathrm{best}}-C_{\mathrm{current}})/\max(|C_{\mathrm{best}}|,1)$
+for $25$ optimizer callback calls in a row, that starting guess is eligible
+for stagnation stopping. This equals a relative improvement when the best
+cost exceeds one; below one it is an absolute-cost scale of one. The fitter does
 not allow that stop rule to act immediately. For one starting guess, define:
 
 $$
@@ -4161,7 +4334,9 @@ consecutive stale-count used by the stagnation rule. Therefore an initially flat
 or poor set of early optimizer steps cannot stop a start before the start has
 used the requested minimum fraction of its evaluation budget.
 
-After:
+Both minimum-evaluation conditions continue to apply, so the actual integer
+requirement is $\max(\lceil f_{\mathrm{eval}}n_{\mathrm{eval,max}}\rceil,5N_\theta)$.
+In particular, satisfying only
 
 $$
 n_{\mathrm{eval}}
@@ -4169,7 +4344,9 @@ n_{\mathrm{eval}}
 f_{\mathrm{eval}}\,n_{\mathrm{eval,max}},
 $$
 
-the start stops only if the consecutive stale-count reaches its allowed value.
+does not enable stagnation stopping if fewer than $5N_\theta$ evaluations
+have been used. After the full minimum is met, the start stops only if the
+consecutive stale-count reaches its allowed value.
 For normal starts that value is:
 
 $$
@@ -4180,8 +4357,11 @@ For near-complete and near-pass continuations, $n_{\mathrm{eval,max}}$ is
 larger, so the same $f_{\mathrm{eval}}$ rule is applied to the continuation's
 larger evaluation budget.
 
-Termination from SciPy's `ftol` cost-change rule is disabled, so the explicit
-callback rule above, `--min_eval`, and `--max-nfev` control early stopping [4].
+SciPy's ftol and xtol termination conditions are disabled. Termination can
+still occur from the callback above, the nfev limit, or the bounded solver's
+gradient tolerance: gtol is $10^{-12}$ for normal starts and $10^{-15}$ for
+the named continuation starts. A numerical termination reason does not
+replace the subsequent mechanical curve-quality checks [4,8].
 
 ---
 
@@ -4221,6 +4401,12 @@ callback rule above, `--min_eval`, and `--max-nfev` control early stopping [4].
   division in the stress-based rupture equations used by this fitter.
 - Source code, including diagnostic field definitions, remains authoritative
   where a historical name could suggest a different physical interpretation.
+- The rupture-start initializer and the simulator currently offset their
+  seeded exposure-draw indices by one because only the simulator reserves
+  its first draw for the separate spring. The explicit mismatch is described
+  in Branch-Specific Rupture Starting Values. It affects a starting estimate,
+  not the subsequently evaluated mechanical equations; it was not corrected
+  as part of a documentation-only revision.
 
 ## Consolidation Changes
 
@@ -4250,6 +4436,32 @@ L_optimization_study branch.
 7. NumPy, SciPy, and Matplotlib are the external calculation dependencies;
    Tkinter provides the desktop pickers. No Julia installation, intensity
    file, input/output repository folder, or external analysis script is needed.
+
+### Documentation Accuracy Revisions
+
+The documentation revision changes no application code, parameter value,
+detector, residual, measured data, or acceptance condition. It replaces the
+former component-name boxes with conventional spring/dashpot schematics,
+shows rupture as an irreversible open load path, and states every depicted
+recruitment/rupture condition mathematically. The figures are original
+drawings of the implemented equations, not reproduced experimental figures.
+
+Descriptions corrected against the code include the smooth slope-loss
+coefficient (30, not 10), the distinction between maximum pre-failure stress
+and the stress immediately before the latest near-complete rupture, the
+experimental mean time interval, per-start evaluation budgets and stopping
+normalization, the auxiliary versus branch-counting event detectors, and
+the initializer's exposure-draw index mismatch. These are documentation
+corrections and disclosed implementation limitations, not silent code fixes.
+The common reference-area interpretation of path stresses and absence of
+finite-strain area/kinematic updates are also stated explicitly as modeling
+assumptions and limitations, not represented as experimental findings.
+
+The figures/ directory contains only documentation drawings and their
+Matplotlib generator Draw.py. Neither fitter.py nor simulator.py imports
+it. The Git allowlist includes only the named SVGs and generator; other
+local data, output, and files remain ignored. Draw.py reads no experimental
+data and performs no fit. It uses symbolic/geometric illustrations only.
 
 Reproduction commands, tested dependency versions, file formats, and
 operating instructions are isolated in [HowToRun.md](HowToRun.md).

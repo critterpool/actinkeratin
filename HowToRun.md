@@ -566,9 +566,10 @@ The consolidation was checked against the source working version on
   not evidence of experimental fit quality.
 - All 88 curves from the original HaCaT high-strain CSV produced identical
   corrected arrays before and after consolidation. Its checksum was unchanged.
-- All six Mermaid diagrams rendered, and 282 displayed plus 268 inline
-  mathematical expressions passed local syntax checks with network access
-  disabled. The diagram layouts were inspected.
+- The initial check rendered six top-level Mermaid diagrams and checked 282
+  displayed plus 268 inline expressions with network access disabled. It did
+  not include the three additional diagrams embedded in the detailed
+  derivations; this was not a complete diagram-validation check.
 
 These checks are not a complete refit of the experimental dataset, a
 parameter-identifiability analysis, or proof of real dialog stacking on
@@ -590,10 +591,27 @@ window was started during this verification.
 
 ## Reading the Documentation
 
-README.md uses LaTeX mathematics and Mermaid diagrams directly in Markdown;
-no image folder is required. Use GitHub's rendered Markdown or a local
-preview with support for both. A raw text editor shows the equation and
-diagram source rather than the rendered figures.
+The documentation revision was checked by generating and rendering all nine
+SVG diagrams locally, inspecting the rendered figures, and checking 288
+displayed plus 354 inline mathematical expressions. The rendered SVGs had
+no clipped or overlapping text labels in the 1200-pixel-wide previews.
+Application source and requirements were verified unchanged against the
+current commit; the figure generator is separate from the runtime programs.
+These checks establish rendering and the inspected code/documentation
+correspondence, not experimental validation or parameter identifiability.
+
+README.md uses LaTeX mathematics and nine mechanical/calculation SVG diagrams
+in figures/. Keep figures/ alongside the README to
+display its schematics; it is not required for fitting or simulation.
+The drawings show physical components, strain compatibility, rupture
+exposure and loss of transmitted stress, not only component names.
+Use GitHub's rendered Markdown or a local preview with support for images
+and mathematics. A raw text editor shows equation source and image links.
+
+figures/Draw.py regenerates the SVGs using the existing Matplotlib dependency.
+It is an optional documentation generator, not another analysis entry point.
+It reads no CSV or workbook, performs no fit, and changes only the named
+documentation images. All original experimental data remain untouched.
 
 ## Documentation and Software References
 
@@ -605,4 +623,3 @@ diagram source rather than the rendered figures.
 - [Windows read-only shared file access](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
 - [SciPy least_squares](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.least_squares.html)
 - [VS Code Python launcher quotation issue](https://github.com/microsoft/vscode-python/issues/26274)
-- [GitHub Mermaid diagrams](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/creating-diagrams)
