@@ -6,6 +6,9 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+from datetime import date, datetime
+import hashlib
+import io
 import inspect
 import json
 import math
@@ -324,6 +327,7 @@ class ExperimentTrace:
         stress: np.ndarray,
         strain_rate: float,
         input_processing: Dict[str, object] | None = None,
+        metadata: Dict[str, str] | None = None,
     ) -> None:
         self.exp = exp
         self.sample = sample
@@ -332,6 +336,7 @@ class ExperimentTrace:
         self.stress = stress
         self.strain_rate = strain_rate
         self.input_processing = dict(input_processing or {})
+        self.metadata = dict(metadata or {})
 
     @property
     def trace_id(self) -> str:
@@ -372,6 +377,61 @@ def experiment_stress_divisor(exp_name: str) -> float:
     return LEGACY_STRESS_DIVISORS[int(match.group(1))] if match else 1.0
 
 
+CONDITION_FIELDS = ("CellLine", "Treatment", "Dosage", "Duration", "Displacement", "Displacement Rate", "Date")
+STRUCTURED_COLUMNS = set(CONDITION_FIELDS) | {"Overall SampleNumber", "Date SampleNumber", "Time", "Strain", "Stress"}
+VIDEO_CLASSES = ("1", "2", "3", "4", "5", "N/A")
+
+
+def positive_sample_number(value: object, label: str, minimum: int = 1) -> int:
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be an integer, got {value!r}") from exc
+    if not math.isfinite(number) or not number.is_integer() or number < minimum:
+        raise ValueError(f"{label} must be an integer >= {minimum}, got {value!r}")
+    return int(number)
+
+
+def normalize_experiment_date(value: object) -> str:
+    if isinstance(value, (date, datetime)):
+        return value.strftime("%Y-%m-%d")
+    for fmt in ("%m-%d-%y", "%m-%d-%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(str(value).strip(), fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    raise ValueError(f"Unsupported experiment date {value!r}; use MM-DD-YY, MM-DD-YYYY, or YYYY-MM-DD")
+
+
+def normalize_condition(value: object) -> str:
+    text = str(value).strip().lower().replace("\u00b5", "u").replace("\u03bc", "u")
+    return re.sub(r"[\s_/]+", "", text)
+
+
+def prepare_structured_rows(rows: List[Dict[str, str]]) -> Dict[Tuple[str, str], Dict[str, str]]:
+    metadata_by_key = {}
+    identities = {}
+    for row_number, row in enumerate(rows, start=2):
+        metadata = {name: str(row.get(name) or "").strip() for name in CONDITION_FIELDS}
+        if any(not metadata[name] for name in CONDITION_FIELDS if name not in {"Dosage", "Duration"}):
+            raise ValueError(f"CSV row {row_number}: condition metadata other than Dosage/Duration must not be blank")
+        normalize_experiment_date(metadata["Date"])
+        overall = str(positive_sample_number(row.get("Overall SampleNumber"), "Overall SampleNumber"))
+        local = str(positive_sample_number(row.get("Date SampleNumber"), "Date SampleNumber"))
+        metadata.update({"Overall SampleNumber": overall, "Date SampleNumber": local})
+        exp = " | ".join(metadata[name] for name in CONDITION_FIELDS)
+        identity = (exp, local)
+        if identity in identities and identities[identity] != overall:
+            raise ValueError(f"CSV row {row_number}: one date-specific sample has multiple overall identifiers")
+        identities[identity] = overall
+        key = (exp, overall)
+        if key in metadata_by_key and metadata_by_key[key] != metadata:
+            raise ValueError(f"CSV row {row_number}: conflicting metadata for overall sample {overall}")
+        metadata_by_key[key] = metadata
+        row.update({"Exp": exp, "SampleNumber": overall, "TimeAdjusted": row.get("Time")})
+    return metadata_by_key
+
+
 def read_experiment_csv(
     path: Path,
     nucleus_distance_um: float,
@@ -387,10 +447,15 @@ def read_experiment_csv(
         reader = csv.DictReader(handle)
         fieldnames = set(reader.fieldnames or [])
         required = {"SampleNumber", "TimeAdjusted", "Strain", "Stress", "Exp"}
-        missing = required.difference(fieldnames)
-        if missing:
-            raise ValueError(f"Missing CSV columns: {sorted(missing)}")
+        structured = STRUCTURED_COLUMNS.issubset(fieldnames)
+        if not structured and not required.issubset(fieldnames):
+            raise ValueError(
+                f"Missing CSV columns. Legacy format needs {sorted(required - fieldnames)}; "
+                f"condition-column format needs {sorted(STRUCTURED_COLUMNS - fieldnames)}"
+            )
         rows = list(reader)
+
+    metadata_by_key = prepare_structured_rows(rows) if structured else {}
 
     print(f"Read {len(rows)} CSV rows from {path}", file=sys.stderr)
     grouped: Dict[Tuple[str, str], List[Dict[str, str]]] = {}
@@ -459,7 +524,7 @@ def read_experiment_csv(
 
         time = arr[:, 0]
         strain = arr[:, 1]
-        stress_divisor = experiment_stress_divisor(exp)
+        stress_divisor = 1.0 if structured else experiment_stress_divisor(exp)
         stress = arr[:, 2] / stress_divisor
         if zero_stress:
             stress = stress - stress[0]
@@ -483,7 +548,10 @@ def read_experiment_csv(
             time=time,
             strain=strain,
             stress=stress,
-            strain_rate=parse_prescribed_strain_rate(exp, nucleus_distance_um),
+            strain_rate=parse_prescribed_strain_rate(
+                metadata_by_key[(exp, sample)]["Displacement Rate"] if structured else exp,
+                nucleus_distance_um,
+            ),
             input_processing={
                 "source_csv": str(path.resolve()),
                 "strain_scale": CSV_STRAIN_SCALE,
@@ -491,9 +559,13 @@ def read_experiment_csv(
                 "stress_zeroed_after_correction": bool(zero_stress),
                 "clip_to_peak": bool(clip_to_peak),
                 "nucleus_distance_um": float(nucleus_distance_um),
-                "experiment_name_preserved": True,
-                "legacy_protocol_source": "OlderCurveDataAnalysis.py: parse_experiment_metadata and normalize_stress",
+                "schema": "condition_columns" if structured else "legacy_exp",
+                "experiment_name_preserved": not structured,
+                "condition_metadata": metadata_by_key.get((exp, sample), {}),
+                "stress_correction_policy": "already processed stress; no legacy divisor" if structured else "legacy experiment-name divisors",
+                "legacy_protocol_source": None if structured else "OlderCurveDataAnalysis.py: parse_experiment_metadata and normalize_stress",
             },
+            metadata=metadata_by_key.get((exp, sample)),
         )
         traces.append(trace)
         if stress_divisor != 1.0:
@@ -517,6 +589,375 @@ def read_experiment_csv(
     if not traces:
         raise ValueError("No valid traces found in CSV")
     return traces
+
+
+def read_shared_bytes(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except PermissionError:
+        if os.name != "nt":
+            raise
+    # Excel permits shared readers even when a normal Python open is denied.
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    handle = create(str(path.resolve()), 0x80000000, 0x1 | 0x2 | 0x4, None, 3, 0x80, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except Exception:
+        close = kernel.CloseHandle
+        close.argtypes = (wintypes.HANDLE,)
+        close(handle)
+        raise
+    with os.fdopen(descriptor, "rb") as stream:
+        return stream.read()
+
+
+def parse_filter_sheet_title(title: str) -> Dict[str, str]:
+    tokens = title.split()
+    if len(tokens) < 2:
+        raise ValueError(f"Workbook sheet {title!r}: expected date followed by treatment")
+    metadata = {"Date": normalize_experiment_date(tokens[0]), "Treatment": tokens[1]}
+    for token in tokens[2:]:
+        normalized = normalize_condition(token)
+        if re.fullmatch(r"\d+(?:\.\d+)?um(?:s|-s)", normalized):
+            field = "Displacement Rate"
+        elif re.fullmatch(r"\d+(?:\.\d+)?um", normalized):
+            field = "Displacement"
+        elif re.fullmatch(r"\d+(?:\.\d+)?(?:h|min|s|d)", normalized):
+            field = "Duration"
+        elif re.fullmatch(r"\d+(?:\.\d+)?(?:ugml|ngml|mgml|mm|um)", normalized):
+            field = "Dosage"
+        else:
+            raise ValueError(f"Workbook sheet {title!r}: unsupported metadata token {token!r}")
+        if field in metadata:
+            raise ValueError(f"Workbook sheet {title!r}: repeated {field}")
+        metadata[field] = token
+    return metadata
+
+
+def read_video_filter(path: Path) -> Tuple[List[Dict[str, object]], Dict[str, object]]:
+    try:
+        import openpyxl
+    except ImportError as exc:
+        raise ValueError("Workbook filtering needs openpyxl; install the updated requirements.txt") from exc
+    data = read_shared_bytes(path)
+    records = []
+    workbook = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    try:
+        for sheet in workbook:
+            metadata = parse_filter_sheet_title(sheet.title)
+            rows = sheet.iter_rows(values_only=True)
+            headers = [str(value or "").strip() for value in next(rows, ())]
+            required = ("Video Number", "Classification", "Rupture?")
+            if any(headers.count(name) != 1 for name in required):
+                raise ValueError(f"Workbook sheet {sheet.title!r}: needs unique columns {required}")
+            indices = [headers.index(name) for name in required]
+            for row_number, row in enumerate(rows, start=2):
+                if all(value is None for value in row):
+                    continue
+                values = [row[index] if index < len(row) else None for index in indices]
+                location = f"{sheet.title}!{row_number}"
+                video = positive_sample_number(values[0], f"{location} Video Number", minimum=0)
+                classification = values[1]
+                if classification is not None:
+                    text = str(classification).strip()
+                    if text.upper() == "N/A":
+                        classification = "N/A"
+                    else:
+                        try:
+                            classification = str(positive_sample_number(text, f"{location} Classification"))
+                        except ValueError as exc:
+                            raise ValueError(f"{location}: classification must be 1-5, N/A, or blank") from exc
+                        if classification not in VIDEO_CLASSES:
+                            raise ValueError(f"{location}: classification must be 1-5 or N/A")
+                rupture = values[2]
+                if rupture is not None and not isinstance(rupture, bool):
+                    text = str(rupture).strip().lower()
+                    if text not in {"true", "false", "yes", "no", "1", "0"}:
+                        raise ValueError(f"{location}: unrecognized Rupture? value {rupture!r}")
+                    rupture = text in {"true", "yes", "1"}
+                records.append({"sheet": sheet.title, "row": row_number, "video": video,
+                                "classification": classification, "ruptured": rupture, "metadata": metadata})
+    finally:
+        workbook.close()
+    if not records:
+        raise ValueError("The workbook has no video records")
+    return records, {"path": str(path.resolve()), "sha256": hashlib.sha256(data).hexdigest(),
+                     "records": len(records), "saved_values_only": True}
+
+
+def condition_options(traces: Sequence[ExperimentTrace]) -> Dict[str, List[str]]:
+    fields = list(CONDITION_FIELDS)
+    if any(not trace.metadata for trace in traces):
+        fields.append("Experiment")
+    return {field: sorted({trace.exp if field == "Experiment" else trace.metadata.get(field, "Unspecified")
+                           for trace in traces}) for field in fields}
+
+
+def select_experiment_traces(
+    traces: Sequence[ExperimentTrace],
+    conditions: Dict[str, Sequence[str]] | None = None,
+    filtering: bool = False,
+    records: Sequence[Dict[str, object]] | None = None,
+    classifications: Sequence[str] = ("1",),
+    ruptured: bool = True,
+) -> Tuple[List[ExperimentTrace], List[Dict[str, object]]]:
+    if filtering and records is None:
+        raise ValueError("Choose a video-filter workbook, or turn video filtering off")
+    selected, audit = [], []
+    used_records = {}
+    output_keys = set()
+    for trace in traces:
+        key = (safe_name(trace.exp), safe_name(str(trace.sample)))
+        if key in output_keys:
+            raise ValueError(f"Duplicate output identity {trace.trace_id}; do not load the same curve twice")
+        output_keys.add(key)
+        entry = {"trace_id": trace.trace_id, "source_csv": trace.input_processing.get("source_csv", ""),
+                 **trace.metadata, "included": False, "reason": "", "sheet": "", "row": "",
+                 "video": "", "classification": "", "ruptured": ""}
+        if any((trace.exp if field == "Experiment" else trace.metadata.get(field, "Unspecified")) not in values
+               for field, values in (conditions or {}).items()):
+            entry["reason"] = "condition_not_selected"
+        elif filtering:
+            if not trace.metadata:
+                raise ValueError("Video filtering requires condition-column CSV metadata, including Date SampleNumber")
+            video = positive_sample_number(trace.metadata["Date SampleNumber"], "Date SampleNumber") - 1
+            matches = []
+            for record_index, record in enumerate(records):
+                if record["video"] != video:
+                    continue
+                match = all(
+                    (normalize_experiment_date(trace.metadata[field]) == value if field == "Date"
+                     else normalize_condition(trace.metadata.get(field, "")) == normalize_condition(value))
+                    for field, value in record["metadata"].items()
+                )
+                if match:
+                    matches.append((record_index, record))
+            if len(matches) > 1:
+                raise ValueError(f"Ambiguous workbook match for {trace.trace_id}: "
+                                 + ", ".join(f"{r['sheet']}!{r['row']}" for _, r in matches))
+            if not matches:
+                entry["reason"] = "no_workbook_match"
+            else:
+                record_index, record = matches[0]
+                if record_index in used_records:
+                    raise ValueError(f"Workbook row {record['sheet']}!{record['row']} matches multiple curves; "
+                                     "select a single condition or supply unambiguous workbook metadata")
+                used_records[record_index] = trace.trace_id
+                entry.update({name: record[name] for name in ("sheet", "row", "video", "classification", "ruptured")})
+                if record["ruptured"] is not True:
+                    entry["reason"] = "not_ruptured" if record["ruptured"] is False else "rupture_unknown"
+                elif not ruptured:
+                    entry["reason"] = "ruptured_not_selected"
+                elif record["classification"] not in classifications:
+                    entry["reason"] = "classification_not_selected"
+        if not entry["reason"]:
+            entry.update({"included": True, "reason": "included"})
+            selected.append(trace)
+        audit.append(entry)
+    return selected, audit
+
+
+def choose_experiment_traces(traces: List[ExperimentTrace], read_more) -> Tuple[List[ExperimentTrace], Dict[str, object], List[Dict[str, object]]]:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    root = tk.Tk()
+    root.title("Choose experiments")
+    root.geometry("1000x720")
+    root.minsize(720, 520)
+    root.columnconfigure(0, weight=1)
+    root.rowconfigure(0, weight=1)
+    frame = ttk.Frame(root, padding=12)
+    frame.grid(sticky="nsew")
+    frame.columnconfigure(0, weight=1)
+    frame.rowconfigure(1, weight=1)
+    frame.rowconfigure(4, weight=2)
+    toolbar = ttk.Frame(frame)
+    toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+    notebook = ttk.Notebook(frame)
+    notebook.grid(row=1, column=0, sticky="nsew")
+    enabled = tk.BooleanVar(root, value=False)
+    class_vars = {value: tk.BooleanVar(root, value=value == "1") for value in VIDEO_CLASSES}
+    rupture_var = tk.BooleanVar(root, value=True)
+    workbook_label = tk.StringVar(root, value="No workbook selected")
+    status = tk.StringVar(root)
+    variables = {}
+    records, workbook_info, result = None, None, None
+    filter_widgets = []
+    options_frame = ttk.Frame(frame)
+    options_frame.grid(row=2, column=0, sticky="ew", pady=10)
+    ttk.Checkbutton(options_frame, text="Filter using video workbook", variable=enabled,
+                    command=lambda: toggle_filter()).grid(row=0, column=0, sticky="w")
+    browse = ttk.Button(options_frame, text="Choose workbook", command=lambda: load_workbook())
+    browse.grid(row=0, column=1, padx=10)
+    filter_widgets.append(browse)
+    workbook_text = ttk.Label(options_frame, textvariable=workbook_label, wraplength=650)
+    workbook_text.grid(row=1, column=0, columnspan=3, sticky="w", pady=4)
+    classes_frame = ttk.Frame(options_frame)
+    classes_frame.grid(row=2, column=0, columnspan=3, sticky="w")
+    ttk.Label(classes_frame, text="Classification:").pack(side="left", padx=(0, 8))
+    for value, variable in class_vars.items():
+        control = ttk.Checkbutton(classes_frame, text=value, variable=variable, command=lambda: refresh())
+        control.pack(side="left", padx=6)
+        filter_widgets.append(control)
+    rupture_box = ttk.Checkbutton(classes_frame, text="Ruptured videos", variable=rupture_var, command=lambda: refresh())
+    rupture_box.pack(side="left", padx=16)
+    filter_widgets.append(rupture_box)
+    status_text = ttk.Label(frame, textvariable=status, wraplength=930)
+    status_text.grid(row=3, column=0, sticky="w", pady=(0, 8))
+    frame.bind("<Configure>", lambda event: (
+        status_text.configure(wraplength=max(300, event.width - 24)),
+        workbook_text.configure(wraplength=max(300, event.width - 24)),
+    ))
+    preview_frame = ttk.Frame(frame)
+    preview_frame.grid(row=4, column=0, sticky="nsew")
+    preview_frame.columnconfigure(0, weight=1)
+    preview_frame.rowconfigure(0, weight=1)
+    preview = ttk.Treeview(preview_frame, columns=("sample", "condition", "decision"), show="headings", height=10)
+    for name, label, width in (("sample", "Sample", 70), ("condition", "Experiment", 580), ("decision", "Selection", 190)):
+        preview.heading(name, text=label)
+        preview.column(name, width=width, minwidth=50)
+    preview.grid(row=0, column=0, sticky="nsew")
+    scrollbar = ttk.Scrollbar(preview_frame, orient="vertical", command=preview.yview)
+    scrollbar.grid(row=0, column=1, sticky="ns")
+    preview.configure(yscrollcommand=scrollbar.set)
+    horizontal = ttk.Scrollbar(preview_frame, orient="horizontal", command=preview.xview)
+    horizontal.grid(row=1, column=0, sticky="ew")
+    preview.configure(xscrollcommand=horizontal.set)
+    actions = ttk.Frame(frame)
+    actions.grid(row=5, column=0, sticky="e", pady=(12, 0))
+
+    def choices():
+        return {field: [value for value, variable in values.items() if variable.get()]
+                for field, values in variables.items()}
+
+    def refresh():
+        preview.delete(*preview.get_children())
+        try:
+            selected, audit = select_experiment_traces(traces, choices(), enabled.get(), records,
+                                                      [v for v, var in class_vars.items() if var.get()], rupture_var.get())
+        except ValueError as exc:
+            status.set(str(exc))
+            run_button.state(["disabled"])
+            return
+        status.set(f"{len(selected)} of {len(traces)} curves selected")
+        run_button.state(["!disabled"] if selected else ["disabled"])
+        for trace, entry in zip(traces, audit):
+            preview.insert("", "end", values=(trace.sample, trace.exp, str(entry["reason"]).replace("_", " ")))
+
+    def rebuild_conditions():
+        previous = {field: {value: var.get() for value, var in values.items()} for field, values in variables.items()}
+        for tab in notebook.tabs():
+            notebook.nametowidget(tab).destroy()
+        variables.clear()
+        for field, values in condition_options(traces).items():
+            page = ttk.Frame(notebook)
+            notebook.add(page, text=field)
+            canvas = tk.Canvas(page, highlightthickness=0)
+            scroll = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
+            scroll.pack(side="right", fill="y")
+            canvas.pack(side="left", fill="both", expand=True)
+            canvas.configure(yscrollcommand=scroll.set)
+            interior = ttk.Frame(canvas)
+            window = canvas.create_window((0, 0), window=interior, anchor="nw")
+            interior.bind("<Configure>", lambda event, c=canvas: c.configure(scrollregion=c.bbox("all")))
+            canvas.bind("<Configure>", lambda event, c=canvas, w=window: c.itemconfigure(w, width=event.width))
+            variables[field] = {}
+            for value in values:
+                variable = tk.BooleanVar(root, value=previous.get(field, {}).get(value, True))
+                variables[field][value] = variable
+                ttk.Checkbutton(interior, text=value or "Not specified", variable=variable, command=refresh).pack(anchor="w", padx=8, pady=3)
+        refresh()
+
+    def add_csv():
+        paths = filedialog.askopenfilenames(parent=root, title="Add experiment CSV files", filetypes=[("CSV files", "*.csv")])
+        if not paths:
+            return
+        try:
+            additions = [trace for path in paths for trace in read_more(Path(path))]
+            select_experiment_traces(traces + additions)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("Cannot add data", str(exc), parent=root)
+            return
+        traces.extend(additions)
+        rebuild_conditions()
+
+    def load_workbook():
+        nonlocal records, workbook_info
+        path = filedialog.askopenfilename(parent=root, title="Choose video-filter workbook", filetypes=[("Excel workbook", "*.xlsx")])
+        if path:
+            try:
+                new_records, new_info = read_video_filter(Path(path))
+            except Exception as exc:
+                messagebox.showerror("Cannot read workbook", str(exc), parent=root)
+            else:
+                records, workbook_info = new_records, new_info
+                workbook_label.set(str(path))
+        refresh()
+
+    def toggle_filter():
+        for control in filter_widgets:
+            control.state(["!disabled"] if enabled.get() else ["disabled"])
+        if enabled.get() and records is None:
+            load_workbook()
+        else:
+            refresh()
+
+    def accept():
+        nonlocal result
+        try:
+            selected, audit = select_experiment_traces(traces, choices(), enabled.get(), records,
+                                                      [v for v, var in class_vars.items() if var.get()], rupture_var.get())
+            if not selected:
+                raise ValueError("No curves selected")
+        except ValueError as exc:
+            messagebox.showerror("Cannot start fitting", str(exc), parent=root)
+            return
+        result = (selected, {"mode": "gui", "conditions": choices(), "video_filter_enabled": enabled.get(),
+                             "classifications": [v for v, var in class_vars.items() if var.get()],
+                             "ruptured_selected": rupture_var.get(), "nonruptured_excluded_when_filtering": True,
+                             "workbook": workbook_info if enabled.get() else None}, audit)
+        root.destroy()
+
+    ttk.Button(toolbar, text="Add CSV files", command=add_csv).pack(side="left")
+    ttk.Button(actions, text="Cancel", command=root.destroy).pack(side="left", padx=8)
+    run_button = ttk.Button(actions, text="Fit selected curves", command=accept)
+    run_button.pack(side="left")
+    for control in filter_widgets:
+        control.state(["disabled"])
+    try:
+        rebuild_conditions()
+        root.mainloop()
+    finally:
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+    if result is None:
+        raise SystemExit("Experiment selection cancelled; fitting has not started")
+    return result
+
+
+def write_selection_audit(output_dir: Path, selection: Dict[str, object], audit: List[Dict[str, object]], traces: Sequence[ExperimentTrace]) -> None:
+    fields = list(dict.fromkeys(key for entry in audit for key in entry))
+    (output_dir / "selection.json").write_text(json.dumps(selection, indent=2) + "\n", encoding="utf-8")
+    with (output_dir / "selection_audit.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(audit)
+    included = {entry["trace_id"]: entry for entry in audit if entry["included"]}
+    for trace in traces:
+        trace.input_processing["selection"] = {"settings": selection, "decision": included[trace.trace_id]}
 
 
 def normalize_parameter_name(name: str) -> str:
@@ -4716,7 +5157,8 @@ def error_metrics(
     r_squared = float("nan") if total_sum_squares <= 1.0e-24 else 1.0 - residual_sum_squares / total_sum_squares
     return {
         "Exp": trace.exp,
-        "ExperimentGroup": experiment_group(trace.exp),
+        "ExperimentGroup": (" | ".join(trace.metadata[name] for name in CONDITION_FIELDS if name != "Date")
+                            if trace.metadata else experiment_group(trace.exp)),
         "SampleNumber": trace.sample,
         "L": int(l_value),
         "branches": int(branch_count),
@@ -4984,6 +5426,7 @@ def main(argv: Iterable[str] | None = None) -> None:
         parser.error(str(exc))
     if args.fit_fracture and args.fit_target != "stress":
         parser.error("--fit-fracture requires --fit-target stress")
+    gui_selection = args.csv is None or not arg_was_given(raw_argv, "--output-dir")
     print("Starting event-based fitter.", file=sys.stderr, flush=True)
     if args.csv is None:
         print("Waiting for input CSV selection in the file picker.", file=sys.stderr, flush=True)
@@ -5012,7 +5455,21 @@ def main(argv: Iterable[str] | None = None) -> None:
         show_progress=True,
     )
 
+    if gui_selection:
+        print("Waiting for experiment and optional video-filter selections; fitting has not started.", file=sys.stderr, flush=True)
+
+        def read_more(path):
+            return read_experiment_csv(path, args.nucleus_distance_um, not args.no_zero_stress,
+                                       not args.no_clip_to_peak, args.only_exp, args.only_sample_number,
+                                       args.max_traces, True)
+
+        traces, selection, audit = choose_experiment_traces(list(traces), read_more)
+    else:
+        traces, audit = select_experiment_traces(traces)
+        selection = {"mode": "explicit_paths", "video_filter_enabled": False, "conditions": {}, "workbook": None}
+
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    write_selection_audit(args.output_dir, selection, audit, traces)
     all_rows: List[Dict[str, float | str]] = []
     failure_rows: List[Dict[str, str]] = []
     error_rows_by_l: Dict[int, List[Dict[str, float | str]]] = {value: [] for value in l_values}

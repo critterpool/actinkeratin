@@ -426,7 +426,8 @@ are specified in [HowToRun.md](HowToRun.md#input-csv-format). The following
 equations document the actual transformations.
 
 For a configured gauge length $\ell_0=20~\mu\mathrm m$ by default and prescribed
-speed $v$ extracted from the experiment name,
+speed $v$ read from Displacement Rate in condition-column CSVs, or extracted
+from the experiment name in legacy CSVs,
 
 $$
 \dot{\varepsilon}=\frac{v}{\ell_0}.
@@ -443,7 +444,7 @@ $$
 \varepsilon_i=0.01\,\mathrm{Strain}_{\mathrm{CSV},i}.
 $$
 
-The inherited stress normalization is
+For legacy experiment-name CSVs, the inherited stress normalization is
 
 $$
 \sigma_i^{c}=\frac{\mathrm{Stress}_{\mathrm{CSV},i}}{d},
@@ -462,7 +463,17 @@ experimental processing choices, not optimization variables. The reference
 file is not a runtime dependency and is not redistributed here. Its physical
 calibration and uncertainty are not established by the fitting code.
 
-Rows are grouped by the original Exp and SampleNumber, invalid measurements
+Condition-column CSVs instead contain already processed stress. They use
+$d=1$ regardless of date or treatment; neither the classification workbook
+nor a constructed experiment label supplies a calibration factor. Stress in
+kPa and strain in percent are explicit schema assumptions. Values are not
+rescaled to improve a fit or inferred from their magnitude.
+
+Legacy rows are grouped by the original Exp and SampleNumber; condition-column
+rows use the full condition/date metadata and their sample identities. The
+two identifiers Overall SampleNumber and Date SampleNumber remain separate.
+The former identifies output samples; the latter provides the date-local
+video join described below. Invalid measurements
 are discarded and reported, times are sorted, and duplicate timestamps retain
 the first valid row. By default,
 
@@ -477,6 +488,99 @@ the input must therefore have the processing state specified in HowToRun.
 These steps do not validate a constant-rate model or a 20 micrometre gauge
 length for an individual specimen. Default clipping excludes post-peak
 measurements, so pre-peak agreement alone does not validate post-peak behavior.
+
+### Condition Selection and Video-Record Matching
+
+The GUI presents the values actually loaded for cell line, treatment, dose,
+exposure duration, stretch distance, displacement rate, and date. All initial
+condition values are selected. Additional CSVs can be loaded without copying
+them into this repository. A curve remains a separate fitting problem even
+when several dates contribute to the same comparison group. Comparison
+groups retain all six non-date condition fields, including the rate; the
+program does not pool stress measurements across specimens.
+
+Workbook filtering is an optional **selection operation**, not a mechanical
+law, data correction, weight, or fitted parameter. Its master checkbox starts
+off. When enabled, the selected classes initially form $\mathcal C=\{1\}$,
+and the ruptured-video checkbox starts on. Classes 2-5 and literal N/A can be
+selected explicitly. Nonruptured records and unknown rupture statuses are
+excluded entirely whenever workbook filtering is enabled.
+
+For curve $i$, let $s_i$ denote its positive, date-specific sample number,
+and let $v_j$ denote the nonnegative workbook video number on row $j$.
+An eligible row must satisfy
+
+$$
+v_j=s_i-1,
+\qquad
+\operatorname{date}_j=\operatorname{date}_i,
+\qquad
+m_{j,f}=m_{i,f}\quad\text{for every condition field }f
+\text{ stated in the tab title}.
+$$
+
+Overall SampleNumber is not substituted for $s_i$. Date strings use
+month-day-year in the supplied files: 03-06-24 means March 6, 2024. ISO dates
+are also accepted. Matching normalizes case, whitespace, micro-symbols, and
+slash/underscore separators; it does not equate different concentration or
+time units. Metadata omitted from a title is not guessed. If one workbook
+row could apply to multiple selected curves, or multiple rows match one
+curve, fitting is blocked rather than arbitrarily assigning the record.
+
+Let $A_i$ indicate that the selected condition checkboxes admit curve $i$,
+$U_i$ indicate a unique matching workbook record, $c_i$ denote that record's
+classification, and $R_i$ indicate that Rupture? is explicitly true. With
+the ruptured-video checkbox selected, the inclusion indicator is
+
+$$
+I_i=
+\begin{cases}
+A_i,&\text{workbook filtering off},\\
+A_i U_i\,\mathbf 1[c_i\in\mathcal C]R_i,
+&\text{workbook filtering on}.
+\end{cases}
+$$
+
+Clearing the ruptured-video checkbox selects no curves; it never activates
+nonruptured fitting. A missing workbook row, missing class, or unknown
+rupture status does not count as an affirmative observation. In particular,
+an empty classification is distinct from the literal N/A class. The workbook
+records selection evidence only: it does not set simulated rupture strains
+or replace the mechanical break targets detected from a selected curve.
+
+The supplied 13-curve PVIgG CSV and saved filtering workbook retain
+date-specific samples **3, 4, 6, 8, 10, and 13** under the initial class-1,
+ruptured selection. This is an indexing/selection check, not a validation of
+the classification scheme or a successful optimization. A default-filtered
+comparison describes this selected population, not all recorded videos.
+
+The following assumptions and changes are explicit:
+
+- The new CSV schema supplies already processed stress, prescribed speed,
+  and separate overall/date-specific identifiers. The legacy reader remains
+  available with its original stress corrections.
+- The workbook is read-only, with cached saved values and no formula
+  evaluation. Sheet titles provide only their stated metadata. The reader
+  closes the workbook after reading, following the
+  [openpyxl read-only API](https://openpyxl.readthedocs.io/en/stable/optimized.html).
+- Classifications are supplied annotations. No meaning or numerical ordering
+  of classes beyond exact membership is inferred by the fitter.
+- Filtering removes entire curves before event detection and optimization;
+  it does not smooth, interpolate, duplicate, or alter retained measurements.
+  Existing baseline subtraction and peak clipping still apply in memory.
+- All detector thresholds, branch-allocation rules, constitutive updates,
+  rupture parameters, residuals, optimizer bounds, and acceptance tests are
+  unchanged. In particular, filtering off does not implement censoring:
+  the inherited near-peak failure requirement still applies, even to a
+  video whose nonrupture annotation is being ignored.
+- selection.json and selection_audit.csv record settings, exclusions, source
+  paths, workbook SHA-256, and matching sheet/row/video. Each fitted curve's
+  optimizer-result provenance also includes its metadata and selection.
+
+The original CSV and workbook are never rewritten. The workbook is not a
+runtime requirement when filtering is off. Detailed headers, supported tab
+titles, date conventions, and GUI steps are specified in
+[HowToRun.md](HowToRun.md#optional-video-filtering).
 
 ## Detection and Branch Construction
 
@@ -670,7 +774,9 @@ discourages relaxation times below the experimental time scale.
 flowchart TD
     G["CSV picker and output-folder picker"] --> R["Read and validate measurements"]
     R --> C["Correct stress; baseline; optional peak clipping"]
-    C --> D["Detect recruitments and break targets for selected L"]
+    C --> V["GUI condition selection; optional class and rupture filtering"]
+    V --> A["Record inclusion and exclusion audit"]
+    A --> D["Detect recruitments and break targets for selected L"]
     D --> B["Construct exact actin, keratin, and spring list"]
     B --> N["Generate independent parameter names and bounds"]
     N --> I["Construct data-driven and alternative starting guesses"]
@@ -724,6 +830,9 @@ guarantee a global optimum or unique material parameters.
 | Calculation | Functions in the repository |
 | --- | --- |
 | Input names, corrections, cleaning | fitter.read_experiment_csv, parse_prescribed_strain_rate, experiment_stress_divisor |
+| Condition metadata and GUI selection | fitter.prepare_structured_rows, condition_options, choose_experiment_traces |
+| Saved workbook annotations and unique video join | fitter.read_video_filter, parse_filter_sheet_title, select_experiment_traces |
+| Inclusion/exclusion provenance | fitter.write_selection_audit |
 | Slopes and event acceptance | fitter.slope_change_candidates, detected_recruitment_strains, detected_break_strains |
 | Branch allocation | fitter.main, params_with_recruitment_strains |
 | Independent fit variables and hard bounds | fitter.branch_fit_parameter_names, fit_bounds |
