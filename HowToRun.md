@@ -49,6 +49,16 @@ A virtual environment is machine-local and must not be copied from another
 computer or committed. A locally created .venv directory is ignored by Git;
 it is not part of the distributed code.
 
+For this local installation, the ignored .vscode/launch.json entry named
+**Fitter** explicitly selects .venv/Scripts/python.exe. Select **Fitter**
+in Run and Debug and press **F5**. The local .vscode/settings.json also
+disables the Python Environments extension integration for the reproduced
+nested-filename-quotation launch problem. This setting takes effect after
+a user-initiated **Developer: Reload Window**. No window is reloaded by
+the fitter. A previously selected interpreter can still need an explicit
+**Python: Select Interpreter** selection; defaultInterpreterPath alone
+does not override that selection.
+
 Tkinter is provided by a Python installation with Tcl/Tk support, not by
 requirements.txt. The standard Windows Python installer offers Tcl/Tk.
 On Linux, the distribution's matching Python Tk package may need to be
@@ -107,6 +117,15 @@ guesses and the documented 10-times/25-times continuation budgets can require
 substantially more work. The optimizer uses available CPU workers, so high
 CPU use during a fit can be expected. CPU activity alone is not evidence of
 successful fitting; use the progress and failure records.
+
+Only the main process prints optimizer progress. With parallel numerical
+derivatives, worker evaluations are not included in that counter. Each
+starting guess prints its name and its acceptance or rejection reason.
+The machine-precision step-size guard can end a numerically stalled start
+before its evaluation budget; it does not bypass the fit-quality checks.
+
+The local Model Fitting folder, including PVIGG 12-2-26 results, is ignored
+by Git. Neither it nor local .venv/.vscode files belong in a commit.
 
 ## Input CSV Format
 
@@ -309,82 +328,107 @@ an error; filtering is never silently switched off.
 
 ## Results
 
-The selected output folder is used directly. No branch-name directory is
-added and no Git installation is required for analysis.
-
-For each experiment, sample, and tested offset, results are grouped as:
+The selected output folder is used directly, without a Git branch prefix.
+The default single-L run uses one folder per curve, as in the old fitter:
 
 ~~~text
 <selected output>/
-    selection.json
+    run.json
     selection_audit.csv
-    <experiment>/
-        sample_<sample>/
-            raw_data_plot.png
-            L_4_branches_<total>/
-                branch_counts.json
-                detected_recruitment_strains.csv
-                detected_break_strains.csv
-                best_params.json
-                fit_summary.csv
-                optimizer_result.json
-                fit_predictions.csv
-                events.csv
-                fit_plot.png
-            L_optimization_errors.csv
-            L_optimization_overlay.png
-            L_optimization_error_by_strain.png
-    L_4/
-        dataset_error_summary.csv
-        stress_error_by_strain.png
-    L_optimization_error_summary.csv
-    discretization_error_summary.csv
+    study_summary.csv
+    dataset_error_summary.csv
+    failed_fits.csv                  # when a failure is recorded
     boxplot_*.png
+    stress_error_by_strain.png       # one experiment
+    <experiment>__sample_<sample>/
+        fit.json
+        detected_recruitment_strains.csv
+        detected_break_strains.csv
+        raw_data_plot.png
+        fit_summary.csv
+        fit_predictions.csv
+        events.csv
+        fit_plot.png
+        L_optimization_overlay.png
+        L_optimization_error_by_strain.png
 ~~~
 
-Only outputs applicable to successful fits are written. The single-experiment
-stress_error_by_strain.png is replaced by the existing collection of
-experiment-wise boxplots when several experiment names are present.
-There can also be grouped study summaries under experiment_groups/.
-Additional L values receive corresponding folders.
+There is **one JSON record per fit**, fit.json, instead of separate
+parameter, optimizer, branch-count, and failure JSON files. The run-level
+run.json contains common selections, workbook provenance, settings, and
+fit-record paths with accepted/rejected/error counts.
+
+For several explicitly requested L values, each curve folder contains
+L_4/, L_8/, or the other requested values. Branch counts stay in the record
+and legend, not the folder name. Curve overlays and
+L_optimization_errors.csv remain at curve level. The original fitter's
+dataset-error reports are separated by L only for these multi-L runs.
+The study's L-comparison boxplots remain available for multi-L studies.
 
 | File | Interpretation |
 | --- | --- |
-| selection.json | GUI condition choices, filtering state, selected classes, rupture selection, and workbook path/SHA-256 when used |
-| selection_audit.csv | Every loaded cleaned curve, inclusion/exclusion reason, original metadata, matched sheet/row/video/classification/rupture |
-| branch_counts.json | Accepted detections, actin/keratin counts, spring, and allocation rule; written before optimization |
-| detected_recruitment_strains.csv | Accepted keratin recruitment strains and detection evidence |
-| detected_break_strains.csv | Experimental rupture targets, not simulated rupture events |
-| best_params.json | Selected accepted parameter set, including explicit Maxwell branches |
-| fit_summary.csv | Fitted parameter names, physical values, and least-squares cost |
-| optimizer_result.json | Solver status, starting guess, evaluation counts, quality/failure diagnostics, and input_processing provenance |
-| fit_predictions.csv | Experimental points and interpolated stress predictions, counterfactual Gamma, and simulator state summaries |
-| events.csv | Simulated recruitment, rupture, and literal complete-failure strains |
-| fit_plot.png | Experimental and simulated stress with event markers and total actin/keratin/spring counts |
+| run.json | Condition/filter settings, workbook path and checksum, selection audit, numerical settings, fit-record paths, and status counts |
+| selection_audit.csv | Inclusion/exclusion decisions and matched workbook sheet, row, video, classification, and rupture annotation |
+| fit.json | Model parameters plus fit_result: status, branch counts, detections, optimizer diagnostics, metrics, processing provenance, and failures |
+| study_summary.csv | Accepted curves' L values, branch counts, R squared, stress errors, and fitting time |
+| dataset_error_summary.csv | The original fitter's absolute/percentage errors and errors at specified fractions of measured peak stress |
+| failed_fits.csv | One run-level table of rejected fits and execution/export errors |
+| detected_recruitment_strains.csv | Accepted measured recruitment events and their evidence |
+| detected_break_strains.csv | Measured rupture targets, not simulated rupture events |
+| fit_summary.csv | Fitted parameter names, values, and least-squares cost |
+| fit_predictions.csv | Retained measurements, model predictions, counterfactual Gamma, and state summaries |
+| events.csv | Simulated activation, rupture, and complete-failure strains |
+| fit_plot.png | L-study single-axis stress-strain plot with measured points, model curve, activation/rupture lines, complete-failure marker, and model counts |
 
-raw_data_plot.png contains the **cleaned and corrected fitting input**, not an
-unprocessed copy of the source CSV. Legend totals include paths that later
-break or have not yet recruited.
+raw_data_plot.png contains the **cleaned and corrected fitting input**,
+not an unprocessed source file. Every retained measurement is plotted.
+The fit figure uses the L-study's 12-by-5-inch single-axis layout,
+Times New Roman text, black measured points, red model curve, pale dashed
+activation and rupture lines on that same axis, blue complete-failure
+marker, and in-axis legend. The previously introduced event-strip layout
+was removed; it was not the L-study format. The label additions are
+explicit strain/stress units and the requested actin/keratin counts.
+Overlays retain the L-study comparison colours and show every requested
+L value. R squared is recorded in the summary, not added to the old figure.
 
-The inherited active_branches_fit field is an activation counter and does
-not remove previously ruptured branches. Use events and surviving-state
-outputs when examining how many paths still carry load.
+Model counts include broken and not-yet-recruited paths. Maxwell activation
+markers include initially active paths at zero strain. The inherited
+active_branches_fit field counts activations without subtracting later
+ruptures; surviving-state columns and events describe load-path survival.
+
+### Combined Fit Record
+
+Accepted fit.json files preserve the existing top-level model keys:
+elastic, branches, fracture, and simulation. Additional information is
+stored under fit_result. The standalone simulator can load an accepted
+record directly without extracting another parameter file.
+
+The saved simulation.d_eps and simulation.eps_max are the grid settings
+actually used for the accepted prediction. The seed object's prior
+simulation settings remain under fit_result.parameter_file_simulation.
+The prescribed strain rate remains under fit_result.strain_rate, because
+it is not a field of ModelParameters.
+
+fit_result.accepted means that the model passed the existing fit checks.
+The optimizer's success flag is separate and does not establish fit
+acceptance. Undefined diagnostic numbers are JSON null, not zero.
+Non-finite model parameters are rejected rather than converted.
 
 ### Failed Fits and Reruns
 
-A rejected or failed optimization writes fit_failure.json and fit_failure.csv
-in its attempted L folder, with aggregated failed_L_optimization_fits.csv
-records at sample and run level. The program continues to later fits.
-The compatibility failed_discretization_fits.csv name is also retained.
+fit.json is written before optimization with status fitting and the
+detected events/counts. It is replaced atomically with an accepted,
+rejected, error, or export_error record. A rejected record has no
+accepted model and cannot be loaded as simulator parameters.
 
-No accepted candidate is represented as a successful fit merely because the
-evaluation budget ended. The README specifies the acceptance gates.
+export_error means fitting returned an accepted model but a subsequent
+output operation failed. The combined record retains the model and
+error details. The run continues to later curves.
 
-Existing output directories are not cleared first. A successful rerun
-overwrites matching output filenames. Older successful files or failure
-records can remain from an earlier attempt, and different detected branch
-counts create different folders. Use a new empty output folder for a distinct
-run when stale files would be ambiguous.
+Existing directories are not cleared or silently reorganized. Matching
+generated filenames are overwritten on rerun; use an empty folder for a
+separate run. Old-format result files remain readable and are not
+automatically deleted.
 
 ## Optional JSON Parameter Seed
 
@@ -412,8 +456,10 @@ recruitment strains**. An absent branch list starts empty, not with 1,000
 generated paths. With only global fracture values supplied, those values
 seed newly created Maxwell rupture parameters as described in README.
 
-A saved best_params.json contains the fitted branch list and can instead
-be passed to the standalone simulator for forward evaluation of that model.
+A saved accepted fit.json contains the fitted branch list and can be
+passed directly to the standalone simulator. Existing best_params.json
+parameter files remain supported. Rejected/in-progress fit records are
+not parameter seeds.
 
 ## Command-Line and HPCC Operation
 
@@ -502,7 +548,7 @@ This is an advanced forward calculation, not a second fitter. It has no
 experimental CSV picker. To evaluate a saved fitted model:
 
 ~~~bash
-python simulator.py --config "/full/path/best_params.json" \
+python simulator.py --config "/full/path/fit.json" \
   --output-dir "/full/path/simulation"
 ~~~
 
@@ -510,13 +556,18 @@ Its optional arguments are --config, --output-dir, --strain-rate, --eps-max,
 --d-eps, --seed, and --mode (mean-field or discrete).
 
 The default strain rate is 0.5 per second. The fitted CSV's strain rate is
-recorded in optimizer_result.json; it is not stored as a ModelParameters
-field in best_params.json. Supply the recorded rate when it differs:
+recorded in fit_result.strain_rate inside fit.json; it is not a
+ModelParameters field and is not selected automatically by the simulator.
+Supply that recorded rate when it differs:
 
 ~~~bash
-python simulator.py --config "/full/path/best_params.json" \
+python simulator.py --config "/full/path/fit.json" \
   --output-dir "/full/path/simulation" --strain-rate 0.1
 ~~~
+
+Legacy best_params.json files remain supported. Their recorded rate is
+in the adjacent optimizer_result.json. Rejected or unfinished fit.json
+records are not valid simulator configurations.
 
 Without a config, the standalone simulator retains its historical generated
 demonstration branch list. That route is not used by the combined fitter.
@@ -538,7 +589,7 @@ continuous-time stochastic simulation.
 | Missing CSV columns | Match the required header names exactly |
 | Cannot parse displacement rate | Check the real protocol name and explicit speed; do not invent a rate |
 | Apparently very small Str0/Str1 stress | Check whether the input was already divided before selecting it |
-| No accepted fit / many retries | Read fit_failure.json and the current acceptance diagnostics; increasing a budget does not guarantee an acceptable model |
+| No accepted fit / many retries | Read fit_result.failure and the acceptance diagnostics in fit.json; increasing a budget does not guarantee an acceptable model |
 | Runtime numerical warnings | Inspect the recorded failure and parameter scales; warnings are not proof of a valid fitted result |
 | More paths in a legend than visible markers | Legends show the complete constructed model, including broken and unrecruited paths |
 | Different results after changing seed, library versions, or strain step | These are distinct numerical experiments; record the changes rather than treating them as identical runs |
@@ -591,18 +642,56 @@ window was started during this verification.
 
 ## Reading the Documentation
 
+### Subsequent Debugging Verification
+
+The subsequent debugging passed 73 automated tests, including 101
+full-output simulator comparisons and 390 exactly equal residual-vector
+comparisons against the committed calculation. These checks establish
+implementation consistency, not physical validity or parameter
+identifiability.
+
+Real-data verification was restricted to the supplied workbook's
+ruptured=true records with the default classification-1 selection.
+The six selected curves were processed: samples 3 and 13 passed the
+existing fit-quality checks; samples 4, 6, 8, and 10 were rejected for fit
+quality. The latter are not presented as successful fits.
+A separate current-code regression run repeated sample 13 successfully.
+All GUI selections in these automated runs were supplied programmatically;
+no real picker or experiment window was opened.
+
+The original CSV and workbook checksums remained unchanged. The unfiltered
+batch was stopped at the user's request and is excluded from the final
+verification. The 5% event cutoff and early-response fitting rules remain
+unchanged.
+
+The latest local reporting audit passed **86 automated tests**, including
+the preceding numerical comparisons. Added tests check the consolidated
+JSON records, atomic replacement, accepted-model reloads, rejected-record
+refusal, UTF-8 exports, single-/multi-L output paths, and preservation of
+accepted models after an export failure. Plot tests compare data and event
+coordinates and the single-axis layout directly with the historical
+L-study plotting function. Reporting tests replay stored results and do
+not constitute new experimental fits. The application equations and
+detector/optimizer definitions were structurally compared before and after
+the reporting changes. HPCC was not tested or modified in this audit.
+
+All nine Mermaid diagrams rendered with local offline tools; 296 displayed
+and 366 inline mathematical expressions parsed without syntax errors.
+This validates rendering syntax, not the scientific assumptions.
+
 README.md contains the equations and all nine diagrams directly in Markdown.
 There are no separate image files, image directory, or diagram-generation
 program. GitHub renders its LaTeX mathematics and Mermaid diagrams; a local
 preview needs support for those two formats. A raw text editor shows their
 source. The diagrams state the series/parallel topology, strain compatibility,
-recruitment condition, rupture-exposure condition, and loss of path stress.
+recruitment condition, integrated rupture-rate comparison, and loss of path stress.
 
 Diagram rendering and mathematical syntax are checked separately from
 application behavior. Such checks are not experimental validation,
 parameter-identifiability evidence, or a production refit. Application
-source, requirements, and original experimental data are unchanged by this
-documentation-only correction.
+source, requirements, and original experimental data were unchanged by that
+earlier documentation-only correction. Subsequent debugging changes are
+listed explicitly in README.md under Debugging Changes.
 
 ## Documentation and Software References
 

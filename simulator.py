@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Yash-modified slack-recruited Maxwell fracture simulator.
+Parallel spring-Maxwell simulator with slack recruitment and path rupture.
 
-This model uses a non-slacked SLS-like response plus slack-recruited Maxwell
-branches. The spring path and every Maxwell path have their own breakable bond
-population driven by a force-dependent koff law.
+The separate spring and all Maxwell branches share the imposed strain.
+Each path has its own intact/broken state and stress-dependent rupture rate.
+Maxwell recruitment strain epsilon_{c,j} is stored as slack_strain.
 
 Run:
     python simulator.py --output-dir yash_slack_out
@@ -94,14 +94,14 @@ def make_duque_style_branches(
 
 @dataclass
 class ElasticParameters:
-    """Always-active elastic spring."""
+    """Zero-slack elastic spring; its intact state is tracked separately."""
 
     K0: float = 2.0
 
 
 @dataclass
 class SlackMaxwellBranch:
-    """One linear Maxwell branch with a slack strain threshold."""
+    """One linear Maxwell branch with recruitment strain epsilon_{c,j}."""
 
     K: float
     eta: float
@@ -171,6 +171,12 @@ class SimulationTrace:
 def load_params_from_json(path: Path, *, build_default_branches: bool = True) -> ModelParameters:
     """Load a simulation model or a branch-free seed for event-based fitting."""
     data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        raise ValueError("A parameter file must contain a JSON object")
+    if "fit_result" in data and (
+        not isinstance(data["fit_result"], dict) or data["fit_result"].get("accepted") is not True
+    ):
+        raise ValueError("This fit record contains no accepted model parameters")
     params = (
         ModelParameters() if build_default_branches and "branches" not in data
         else ModelParameters(branches=[])
@@ -265,8 +271,8 @@ class YashSlackMaxwellFractureModel:
     def _active_update(sigma_prev: float, branch: SlackMaxwellBranch, strain_rate: float, dt: float) -> float:
         if dt <= 0.0:
             return sigma_prev
-        decay = math.exp(-(branch.K / branch.eta) * dt)
-        return branch.eta * strain_rate + (sigma_prev - branch.eta * strain_rate) * decay
+        loading_fraction = -math.expm1(-(branch.K / branch.eta) * dt)
+        return sigma_prev * math.exp(-(branch.K / branch.eta) * dt) + branch.eta * strain_rate * loading_fraction
 
     @staticmethod
     def _dashpot_update_active(
@@ -279,8 +285,8 @@ class YashSlackMaxwellFractureModel:
     ) -> float:
         if dt <= 0.0:
             return dashpot_prev
-        decay = math.exp(-(branch.K / branch.eta) * dt)
-        return dashpot_prev + strain_rate * dt + ((sigma_prev - branch.eta * strain_rate) / branch.K) * (1.0 - decay)
+        loading_fraction = -math.expm1(-(branch.K / branch.eta) * dt)
+        return dashpot_prev + strain_rate * dt + ((sigma_prev - branch.eta * strain_rate) / branch.K) * loading_fraction
 
     def advance_branch_states(
         self,
@@ -318,16 +324,16 @@ class YashSlackMaxwellFractureModel:
         dashpot_mid = dashpot_strains[active_mask] + (
             branch_stresses[active_mask] / self.branch_eta[active_mask]
         ) * inactive_dt[active_mask]
-        decay = np.exp(-(self.branch_K[active_mask] / self.branch_eta[active_mask]) * active_dt[active_mask])
-        sigma_next = self.branch_eta[active_mask] * strain_rate + (
-            branch_stresses[active_mask] - self.branch_eta[active_mask] * strain_rate
-        ) * decay
+        loading_fraction = -np.expm1(-(self.branch_K[active_mask] / self.branch_eta[active_mask]) * active_dt[active_mask])
+        sigma_next = branch_stresses[active_mask] * np.exp(
+            -(self.branch_K[active_mask] / self.branch_eta[active_mask]) * active_dt[active_mask]
+        ) + self.branch_eta[active_mask] * strain_rate * loading_fraction
 
         next_stresses[active_mask] = sigma_next
         next_dashpots[active_mask] = dashpot_mid + strain_rate * active_dt[active_mask] + (
             (branch_stresses[active_mask] - self.branch_eta[active_mask] * strain_rate)
             / self.branch_K[active_mask]
-        ) * (1.0 - decay)
+        ) * loading_fraction
 
         return next_stresses, next_dashpots, active_count, recruit, active_dt
 
@@ -419,158 +425,80 @@ class YashSlackMaxwellFractureModel:
         eps_max: Optional[float] = None,
         d_eps: Optional[float] = None,
     ) -> SimulationTrace:
-        if strain_rate <= 0.0:
-            raise ValueError("strain_rate must be positive")
+        if not math.isfinite(strain_rate) or strain_rate <= 0.0:
+            raise ValueError("strain_rate must be finite and positive")
         strain = self.make_strain_grid(eps_max, d_eps)
         time = strain / strain_rate
-        n_steps = strain.size
+        dt = np.diff(strain) / strain_rate
+        count = len(self.params.branches)
 
-        stress = np.zeros(n_steps)
-        gamma = np.zeros(n_steps)
-        branch_sum_stress = np.zeros(n_steps)
+        # Under positive constant-rate loading, a zero-stress path recruits once.
+        extension = np.maximum(strain[:, None] - self.branch_slack, 0.0)
+        exponent = extension * (self.branch_K / self.branch_eta) / strain_rate
+        branch_stress = (self.branch_eta * strain_rate) * (-np.expm1(-exponent))
+        active_dt = np.maximum(
+            strain[1:, None] - np.maximum(strain[:-1, None], self.branch_slack), 0.0
+        ) / strain_rate
+        thresholds = self.rupture_thresholds(1 + count)
+
+        def remaining_paths(rates, durations, assigned):
+            increments = np.zeros_like(rates, dtype=float)
+            # Only first crossing matters. Capping a positive increment at h
+            # preserves that crossing and prevents irrelevant post-break overflow.
+            with np.errstate(over="ignore"):
+                np.multiply(rates, durations, out=increments, where=durations > 0.0)
+            np.minimum(increments, assigned, out=increments)
+            alive = np.ones((strain.size,) + increments.shape[1:], dtype=bool)
+            alive[1:] = np.cumsum(increments, axis=0) < assigned
+            return alive
+
+        branch_alive = remaining_paths(self.koff_array(branch_stress[1:]), active_dt, thresholds[1:])
         elastic = self.params.elastic.K0 * strain
-        maxwell = np.zeros(n_steps)
-        gamma_maxwell = np.zeros(n_steps)
-        elastic_bond_fraction = np.zeros(n_steps)
-        mean_maxwell_bond_fraction = np.ones(n_steps)
-        min_maxwell_bond_fraction = np.ones(n_steps)
-        n_surviving = np.zeros(n_steps)
-        n_broken = np.zeros(n_steps)
-        p_break = np.zeros(n_steps)
-        k_off = np.zeros(n_steps)
-        elastic_bond_force = np.zeros(n_steps)
-        active = np.zeros(n_steps)
-        branch_stresses = np.zeros(len(self.params.branches))
-        dashpot_strains = np.zeros(len(self.params.branches))
-        rupture_thresholds = self.rupture_thresholds(1 + len(self.params.branches))
-        spring_threshold = float(rupture_thresholds[0])
-        branch_thresholds = rupture_thresholds[1:]
-        spring_exposure = 0.0
-        branch_exposure = np.zeros(len(self.params.branches), dtype=float)
-        branch_remaining = np.ones(len(self.params.branches), dtype=float)
-        branch_break = np.full(len(self.params.branches), math.nan)
-        branch_recruit = np.full(len(self.params.branches), math.nan)
-        branch_recruit[self.branch_slack <= 0.0] = 0.0
+        spring_rates = self.params.fracture.k0 * np.exp(np.clip(
+            np.abs(elastic[1:]) / max(self.params.fracture.sigma_c, 1.0e-15), -700.0, 700.0
+        ))
+        spring_alive = remaining_paths(spring_rates, dt, thresholds[0])
+        elastic_fraction = spring_alive.astype(float)
+        maxwell = np.sum(branch_stress * branch_alive, axis=1)
+        gamma_maxwell = np.sum(branch_stress, axis=1)
+        stress = elastic_fraction * elastic + maxwell
+        gamma = elastic + gamma_maxwell
 
-        elastic_fraction_current = 1.0
-        spring_break = math.nan
-        elastic_bond_fraction[0] = elastic_fraction_current
-        n_surviving[0] = 1 + len(self.params.branches)
-        active[0] = self.initial_active_branch_count()
-        gamma_maxwell[0] = float(np.sum(branch_stresses))
-        maxwell[0] = self.remaining_maxwell_stress(branch_stresses, branch_remaining)
-        gamma[0] = float(elastic[0] + gamma_maxwell[0])
-        branch_sum_stress[0] = float(elastic_fraction_current * elastic[0] + maxwell[0])
-        stress[0] = branch_sum_stress[0]
-        first_break_strain = math.nan
-        failure_strain = math.nan
-
-        for i in range(1, n_steps):
-            eps_prev = float(strain[i - 1])
-            eps_next = float(strain[i])
-            d_eps_step = eps_next - eps_prev
-            dt = d_eps_step / strain_rate
-
-            branch_stresses, dashpot_strains, active[i], recruited_this_step, active_dt = self.advance_branch_states(
-                eps_prev,
-                eps_next,
-                strain_rate,
-                dt,
-                branch_stresses,
-                dashpot_strains,
-            )
-            new_recruitment = np.isnan(branch_recruit) & np.isfinite(recruited_this_step)
-            branch_recruit[new_recruitment] = recruited_this_step[new_recruitment]
-            gamma_maxwell[i] = float(np.sum(branch_stresses))
-            gamma[i] = float(elastic[i] + gamma_maxwell[i])
-
-            remaining_prev = branch_remaining.copy()
-            if len(self.params.branches) > 0:
-                k_values = self.koff_array(branch_stresses)
-                intact_mask = branch_remaining > 0.0
-                branch_exposure[intact_mask] += k_values[intact_mask] * active_dt[intact_mask]
-                newly_broken_branches = (
-                    np.isnan(branch_break)
-                    & intact_mask
-                    & (branch_exposure >= branch_thresholds)
-                )
-                branch_remaining[newly_broken_branches] = 0.0
-            else:
-                k_values = np.asarray([], dtype=float)
-                newly_broken_branches = np.asarray([], dtype=bool)
-            broken_fraction = np.maximum(remaining_prev - branch_remaining, 0.0)
-            branch_break[newly_broken_branches] = eps_next
-
-            if not np.isfinite(first_break_strain) and np.any(newly_broken_branches):
-                first_break_strain = eps_next
-
-            maxwell[i] = self.remaining_maxwell_stress(branch_stresses, branch_remaining)
-            force_step = self.load_path_bond_force(elastic[i], elastic_fraction_current)
-            k_step = self.koff(elastic[i])
-            elastic_fraction_next = elastic_fraction_current
-            if elastic_fraction_current > 0.0:
-                spring_exposure += k_step * dt
-                if spring_exposure >= spring_threshold:
-                    elastic_fraction_next = 0.0
-            elastic_broken = max(elastic_fraction_current - elastic_fraction_next, 0.0)
-
-            if not np.isfinite(spring_break) and elastic_fraction_current > 0.0 and elastic_fraction_next <= 0.0:
-                spring_break = eps_next
-
-            if not np.isfinite(first_break_strain) and np.isfinite(spring_break):
-                first_break_strain = eps_next
-
-            branch_sum_step = float(elastic_fraction_next * elastic[i] + maxwell[i])
-            branch_sum_stress[i] = branch_sum_step
-            stress[i] = branch_sum_step
-            elastic_bond_fraction[i] = elastic_fraction_next
-            mean_maxwell_bond_fraction[i] = self.mean_maxwell_bond_fraction(branch_remaining)
-            min_maxwell_bond_fraction[i] = self.min_maxwell_bond_fraction(branch_remaining)
-            n_surviving[i] = elastic_fraction_next + float(np.sum(branch_remaining))
-            n_broken[i] = elastic_broken + float(np.sum(broken_fraction))
-            p_break[i] = 1.0 - math.exp(-k_step * dt)
-            k_off[i] = k_step
-            elastic_bond_force[i] = force_step
-
-            total_remaining_paths = elastic_fraction_next + float(np.sum(branch_remaining))
-            element_failed = total_remaining_paths <= 0.0
-            if element_failed and not np.isfinite(failure_strain):
-                failure_strain = eps_next
-            elastic_fraction_current = elastic_fraction_next
-
-        summary = self._summarize(
-            strain_rate,
-            strain,
-            stress,
-            elastic_bond_fraction,
-            mean_maxwell_bond_fraction,
-            n_broken,
-            first_break_strain,
-            failure_strain,
-        )
+        broken = ~branch_alive
+        has_broken = np.any(broken, axis=0)
+        first_break_index = np.argmax(broken, axis=0)
+        branch_break = np.where(has_broken, strain[first_break_index], math.nan)
+        spring_break_indices = np.flatnonzero(~spring_alive)
+        spring_break = float(strain[spring_break_indices[0]]) if spring_break_indices.size else math.nan
+        recruited = (self.branch_slack <= 0.0) | (strain[-1] > self.branch_slack)
+        branch_recruit = np.where(recruited, self.branch_slack, math.nan)
+        active = np.count_nonzero(
+            (self.branch_slack <= 0.0) | (strain[:, None] > self.branch_slack), axis=1
+        ).astype(float)
+        n_surviving = elastic_fraction + np.sum(branch_alive, axis=1)
+        n_broken = np.zeros(strain.size)
+        n_broken[1:] = n_surviving[:-1] - n_surviving[1:]
+        break_steps = np.flatnonzero(n_broken > 0)
+        first_break = float(strain[break_steps[0]]) if break_steps.size else math.nan
+        failure_steps = np.flatnonzero(n_surviving <= 0)
+        failure = float(strain[failure_steps[0]]) if failure_steps.size else math.nan
+        mean_fraction = np.mean(branch_alive, axis=1) if count else np.ones(strain.size)
+        min_fraction = np.min(branch_alive, axis=1).astype(float) if count else np.ones(strain.size)
+        probability = np.zeros(strain.size)
+        probability[1:] = -np.expm1(-spring_rates * dt)
+        off_rate = np.zeros(strain.size)
+        off_rate[1:] = spring_rates
+        summary = self._summarize(strain_rate, strain, stress, elastic_fraction,
+                                  mean_fraction, n_broken, first_break, failure)
         return SimulationTrace(
-            strain_rate=strain_rate,
-            strain=strain,
-            time=time,
-            stress=stress,
-            gamma=gamma,
-            branch_sum_stress=branch_sum_stress,
-            elastic_stress=elastic,
-            maxwell_stress=maxwell,
-            gamma_maxwell=gamma_maxwell,
-            elastic_bond_fraction=elastic_bond_fraction,
-            mean_maxwell_bond_fraction=mean_maxwell_bond_fraction,
-            min_maxwell_bond_fraction=min_maxwell_bond_fraction,
-            n_surviving=n_surviving,
-            n_broken=n_broken,
-            p_break=p_break,
-            k_off=k_off,
-            elastic_bond_force=elastic_bond_force,
-            active_branches=active,
-            spring_break=spring_break,
-            branch_break=branch_break,
-            branch_recruit=branch_recruit,
-            summary=summary,
+            strain_rate=strain_rate, strain=strain, time=time, stress=stress,
+            gamma=gamma, branch_sum_stress=stress.copy(), elastic_stress=elastic,
+            maxwell_stress=maxwell, gamma_maxwell=gamma_maxwell,
+            elastic_bond_fraction=elastic_fraction, mean_maxwell_bond_fraction=mean_fraction,
+            min_maxwell_bond_fraction=min_fraction, n_surviving=n_surviving, n_broken=n_broken,
+            p_break=probability, k_off=off_rate, elastic_bond_force=np.abs(elastic),
+            active_branches=active, spring_break=spring_break, branch_break=branch_break,
+            branch_recruit=branch_recruit, summary=summary,
         )
 
     def simulate_discrete(

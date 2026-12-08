@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+from dataclasses import asdict
 from datetime import date, datetime
 import hashlib
 import io
@@ -15,6 +16,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -948,9 +950,48 @@ def choose_experiment_traces(traces: List[ExperimentTrace], read_more) -> Tuple[
     return result
 
 
-def write_selection_audit(output_dir: Path, selection: Dict[str, object], audit: List[Dict[str, object]], traces: Sequence[ExperimentTrace]) -> None:
+def json_record_values(value):
+    if isinstance(value, dict):
+        return {str(key): json_record_values(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return [json_record_values(item) for item in value]
+    if isinstance(value, np.generic):
+        return json_record_values(value.item())
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
+def write_json_record(path: Path, record: Dict[str, object]) -> None:
+    contents = json.dumps(json_record_values(record), indent=2, allow_nan=False) + "\n"
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix="." + path.name + ".", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(contents)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def write_fit_record(path: Path, record: Dict[str, object], params: ModelParameters | None = None) -> None:
+    if record.get("accepted") is True and params is None:
+        raise ValueError("An accepted fit record requires model parameters")
+    payload = asdict(params) if params is not None else {}
+    # Undefined diagnostics become null; non-finite model parameters must not.
+    json.dumps(payload, allow_nan=False)
+    payload["fit_result"] = record
+    write_json_record(path, payload)
+
+
+def write_selection_audit(output_dir: Path, selection: Dict[str, object], audit: List[Dict[str, object]], traces: Sequence[ExperimentTrace]) -> Dict[str, object]:
     fields = list(dict.fromkeys(key for entry in audit for key in entry))
-    (output_dir / "selection.json").write_text(json.dumps(selection, indent=2) + "\n", encoding="utf-8")
+    run_record = {"selection": selection, "selection_audit": audit, "status": "running", "fits": []}
+    write_json_record(output_dir / "run.json", run_record)
     with (output_dir / "selection_audit.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
@@ -958,6 +999,7 @@ def write_selection_audit(output_dir: Path, selection: Dict[str, object], audit:
     included = {entry["trace_id"]: entry for entry in audit if entry["included"]}
     for trace in traces:
         trace.input_processing["selection"] = {"settings": selection, "decision": included[trace.trace_id]}
+    return run_record
 
 
 def normalize_parameter_name(name: str) -> str:
@@ -1817,32 +1859,25 @@ def smooth_relaxation_residuals(
     targets = np.asarray([] if break_targets is None else break_targets, dtype=float)
     targets = targets[np.isfinite(targets)]
     break_skip_distance = measured_strain_spacing_scale(strain)
-    residual_values = []
     slope_scale = max(float(stress_scale) / max(float(strain_scale), 1.0e-12), 1.0e-12)
-
-    for position in range(radius, exp_delta.size - radius):
-        neighborhood = slice(position - radius, position + radius + 1)
-        exp_window = exp_delta[neighborhood]
-        negative_count = int(np.count_nonzero(exp_window < 0.0))
-        if negative_count < SMOOTH_RELAXATION_MIN_NEGATIVE_COUNT:
-            continue
-        exp_average = float(np.mean(exp_window))
-        if exp_average >= 0.0:
-            continue
-
-        if targets.size:
-            center = float(unique_strain[center_indices[position]])
-            if break_skip_distance > 0.0:
-                near_break_target = np.any(np.abs(targets - center) <= break_skip_distance)
-            else:
-                near_break_target = np.any(np.isclose(targets, center, rtol=0.0, atol=1.0e-12))
-            if near_break_target:
-                continue
-
-        sim_average = float(np.mean(sim_delta[neighborhood]))
-        residual_values.append((sim_average - exp_average) / slope_scale)
-
-    return np.asarray(residual_values, dtype=float)
+    width = 2 * radius + 1
+    exp_windows = np.lib.stride_tricks.sliding_window_view(exp_delta, width)
+    exp_average = np.mean(exp_windows, axis=1)
+    selected = (
+        np.count_nonzero(exp_windows < 0.0, axis=1) >= SMOOTH_RELAXATION_MIN_NEGATIVE_COUNT
+    ) & ~(exp_average >= 0.0)
+    if targets.size:
+        centers = unique_strain[center_indices[radius:exp_delta.size-radius]]
+        distance = centers[:, None] - targets
+        near_break = (
+            np.any(np.abs(distance) <= break_skip_distance, axis=1)
+            if break_skip_distance > 0.0 else
+            np.any(np.isclose(distance, 0.0, rtol=0.0, atol=1.0e-12), axis=1)
+        )
+        selected &= ~near_break
+    sim_windows = np.lib.stride_tricks.sliding_window_view(sim_delta, width)
+    sim_average = np.mean(sim_windows, axis=1)
+    return (sim_average[selected] - exp_average[selected]) / slope_scale
 
 
 def active_total_stiffness_residuals(
@@ -2208,24 +2243,13 @@ def simulated_drop_at_break_event(sim, event: float) -> float:
     return max(0.0, float(stress[index - 1] - stress[index]))
 
 
-def experimental_l_window_drop(trace: ExperimentTrace, target: float, l_value: int) -> float:
-    strain = np.asarray(trace.strain, dtype=float)
-    stress = np.asarray(trace.stress, dtype=float)
-    finite = np.isfinite(strain) & np.isfinite(stress)
-    strain = strain[finite]
-    stress = stress[finite]
+def experimental_l_window_drop(
+    trace: ExperimentTrace, target: float, l_value: int,
+    *, sorted_curve: tuple[np.ndarray, np.ndarray] | None = None,
+) -> float:
+    strain, stress = sorted_unique_trace_curve(trace) if sorted_curve is None else sorted_curve
     if strain.size < 2:
         return 0.0
-
-    order = np.argsort(strain)
-    strain = strain[order]
-    stress = stress[order]
-    unique = np.concatenate(([True], np.diff(strain) > 1.0e-12))
-    strain = strain[unique]
-    stress = stress[unique]
-    if strain.size < 2:
-        return 0.0
-
     target_index = int(np.argmin(np.abs(strain - float(target))))
     l_value = max(int(l_value), 1)
     start = max(0, target_index - l_value)
@@ -2260,6 +2284,7 @@ def l_break_drop_residuals(
         return np.full(targets.size, L_BREAK_DROP_MISSING_EVENT_PENALTY, dtype=float)
 
     values = []
+    experimental_curve = sorted_unique_trace_curve(trace)
     scale = max(float(stress_scale), 1.0e-12)
     for target in targets:
         nearest_index = int(np.argmin(np.abs(events - float(target))))
@@ -2268,7 +2293,7 @@ def l_break_drop_residuals(
             values.append(L_BREAK_DROP_MISSING_EVENT_PENALTY)
             continue
         sim_drop = simulated_drop_at_break_event(sim, event)
-        exp_drop = experimental_l_window_drop(trace, float(target), int(l_value))
+        exp_drop = experimental_l_window_drop(trace, float(target), int(l_value), sorted_curve=experimental_curve)
         values.append(max(0.0, (sim_drop - exp_drop) / scale))
     return np.asarray(values, dtype=float)
 
@@ -2587,8 +2612,8 @@ class FitObjective:
         self.l_value = l_value
         self.active_stiffness_cap = active_stiffness_cap
         self.eval_count = 0
-        progress_total = max_nfev * (len(names) + 1)
-        self.progress = ProgressBar(f"Fitting {trace.trace_id}", progress_total, show_progress)
+        self._owner_pid = os.getpid()
+        self.progress = ProgressBar(f"Fitting {trace.trace_id}", max_nfev * (len(names) + 1), show_progress)
 
     def __call__(self, encoded_values: Sequence[float]) -> np.ndarray:
         values = residuals(
@@ -2604,13 +2629,16 @@ class FitObjective:
             self.l_value,
             self.active_stiffness_cap,
         )
-        self.eval_count += 1
-        rms = float(np.sqrt(np.mean(values * values))) if values.size else math.nan
-        self.progress.update(self.eval_count, detail=f"rms residual: {rms:.4g}")
+        # SciPy copies this callable to derivative workers; only its owner reports nfev.
+        if os.getpid() == self._owner_pid:
+            self.eval_count += 1
+            rms = float(np.sqrt(np.mean(values * values))) if values.size else math.nan
+            self.progress.update(self.eval_count, detail=f"rms residual: {rms:.4g}")
         return values
 
     def finish(self, result_cost: float) -> None:
-        self.progress.finish(detail=f"cost: {result_cost:.6g}")
+        self.progress.total = max(self.eval_count, 1)
+        self.progress.finish(detail=f"cost: {result_cost:.6g}; main-process calls: {self.eval_count}")
 
 
 class FitQualityError(ValueError):
@@ -2762,8 +2790,8 @@ def maxwell_constant_rate_factor(tau: float, strain_rate: float, active_time: fl
     if tau <= 0.0 or active_time <= 0.0:
         return 0.0
     exponent = -active_time / tau
-    relaxation = 0.0 if exponent < -700.0 else math.exp(exponent)
-    return tau * rate * (1.0 - relaxation)
+    loading_fraction = 1.0 if exponent < -700.0 else -math.expm1(exponent)
+    return tau * rate * loading_fraction
 
 
 def maxwell_constant_rate_stress(K: float, eta: float, slack_strain: float, strain_value: float, strain_rate: float) -> float:
@@ -2912,7 +2940,8 @@ def apply_branch_specific_rupture_start(
     break_targets = finite_sorted_targets(l_break_targets)
     peak_strain = float(scales["peak_strain"])
     peak_stress = float(scales["peak_stress"])
-    thresholds = YashSlackMaxwellFractureModel(base_params).rupture_thresholds(len(base_params.branches))
+    # The simulator reserves the first seeded rupture-threshold draw for the spring.
+    thresholds = YashSlackMaxwellFractureModel(base_params).rupture_thresholds(1 + len(base_params.branches))[1:]
 
     for rank, branch_index in enumerate(sorted_indices):
         branch = base_params.branches[branch_index]
@@ -3942,6 +3971,8 @@ def fit_parameters(
 
         start_label, x0 = start_queue.pop(0)
         attempted_start_count += 1
+        if show_progress:
+            print(f"Starting guess {attempted_start_count}: {start_label}", file=sys.stderr, flush=True)
         current_max_nfev = per_start_nfev
         if start_label.startswith("near-complete continuation"):
             current_max_nfev = max(per_start_nfev, per_start_nfev * NEAR_COMPLETE_NFEV_MULTIPLIER)
@@ -4008,7 +4039,7 @@ def fit_parameters(
             "max_nfev": current_max_nfev,
             "x_scale": "jac",
             "ftol": None,
-            "xtol": None,
+            "xtol": np.finfo(float).eps,
             "gtol": 1.0e-15 if start_label.startswith(("near-complete continuation", "near-pass continuation", "extended near-pass continuation")) else 1.0e-12,
             "verbose": 0,
         }
@@ -4016,6 +4047,8 @@ def fit_parameters(
             least_squares_kwargs["callback"] = stagnation
         if "workers" in inspect.signature(least_squares).parameters:
             least_squares_kwargs["workers"] = workers
+            if workers > 1:
+                objective.progress.total = current_max_nfev
         result = least_squares(**least_squares_kwargs)
         objective.finish(float(result.cost))
         result["start_index"] = attempted_start_count
@@ -4038,6 +4071,8 @@ def fit_parameters(
             )
             problems = fit_quality_problems(metrics)
             if problems:
+                if show_progress:
+                    print(f"Rejected {start_label}: {'; '.join(problems)}", file=sys.stderr, flush=True)
                 nfev_used = getattr(result, "nfev", None)
                 hit_eval_limit = nfev_used is not None and int(nfev_used) >= int(current_max_nfev)
                 failed_quality.append(
@@ -4055,6 +4090,8 @@ def fit_parameters(
                 failed_quality.append(f"{start_label}: {exc}")
                 continue
         valid_results.append((float(result.cost), result, fitted_params, fitted_values))
+        if show_progress:
+            print(f"Passed fit checks: {start_label}; cost: {float(result.cost):.6g}", file=sys.stderr, flush=True)
 
     if not valid_results:
         detail = "; ".join(failed_quality) if failed_quality else "no valid optimizer result"
@@ -4077,7 +4114,7 @@ def trace_output_dir(base_dir: Path, trace: ExperimentTrace) -> Path:
 
 
 def write_summary(path: Path, names: Sequence[str], values: Sequence[float], result_cost: float) -> None:
-    with path.open("w", newline="") as handle:
+    with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(["parameter", "value"])
         for name, value in zip(names, values):
@@ -4086,8 +4123,7 @@ def write_summary(path: Path, names: Sequence[str], values: Sequence[float], res
 
 
 def write_predictions(path: Path, params: ModelParameters, trace: ExperimentTrace, d_eps: float, fit_target: str) -> None:
-    model = YashSlackMaxwellFractureModel(params)
-    sim = model.simulate_mean_field(trace.strain_rate, eps_max=max(float(np.max(trace.strain)), d_eps), d_eps=d_eps)
+    _, _, sim = prediction_arrays(params, trace, d_eps, fit_target)
     stress_fit_gamma = np.interp(trace.strain, sim.strain, sim.gamma)
     stress_fit_branch_sum = np.interp(trace.strain, sim.strain, sim.branch_sum_stress)
     stress_fit = np.interp(trace.strain, sim.strain, sim.stress)
@@ -4097,7 +4133,7 @@ def write_predictions(path: Path, params: ModelParameters, trace: ExperimentTrac
     min_maxwell_bond_fraction_fit = np.interp(trace.strain, sim.strain, sim.min_maxwell_bond_fraction)
     active_fit = np.interp(trace.strain, sim.strain, sim.active_branches)
 
-    with path.open("w", newline="") as handle:
+    with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(
             [
@@ -4165,7 +4201,7 @@ def write_predictions(path: Path, params: ModelParameters, trace: ExperimentTrac
 def write_events(path: Path, params: ModelParameters, trace: ExperimentTrace, d_eps: float) -> None:
     model = YashSlackMaxwellFractureModel(params)
     sim = model.simulate_mean_field(trace.strain_rate, eps_max=failure_check_eps_max(trace, d_eps), d_eps=d_eps)
-    with path.open("w", newline="") as handle:
+    with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(["branch", "type", "slack", "recruit", "break", "complete_failure_strain"])
         writer.writerow(["simulation", "complete_failure", "", "", "", complete_failure_strain(sim)])
@@ -4202,9 +4238,9 @@ def plot_raw_data(path: Path, trace: ExperimentTrace) -> None:
     with plt.rc_context({"font.family": "Times New Roman", "font.size": 11, "lines.linewidth": 1.5}):
         fig, ax = plt.subplots(figsize=(8, 5))
         ax.plot(trace.strain, trace.stress, ".", color="black", markersize=2, markeredgewidth=1.5, label="Exp data")
-        ax.set_xlabel("Strain")
-        ax.set_ylabel("Stress")
-        ax.set_title("Raw Experimental Data")
+        ax.set_xlabel("Engineering strain (-)")
+        ax.set_ylabel("Stress (kPa)")
+        ax.set_title("Retained Experimental Data")
         ax.grid(True, alpha=0.3, linewidth=1.5)
         apply_plot_style(ax)
         fig.tight_layout()
@@ -4247,7 +4283,7 @@ def add_break_lines(ax, spring_break: float, branch_break: np.ndarray, failure_s
 def add_recruit_lines(ax, branch_recruit: np.ndarray, failure_strain: float = math.nan) -> None:
     recruit_strains = limit_events_to_failure(finite_events(branch_recruit), failure_strain)
     if recruit_strains.size == 0:
-        ax.plot([], [], color="red", linestyle="--", linewidth=1.5, alpha=0.2, label="Branch recruited (0)")
+        ax.plot([], [], color="red", linestyle="--", linewidth=1.5, alpha=0.2, label="Maxwell activation (0)")
         return
     for idx, eps in enumerate(recruit_strains):
         ax.axvline(
@@ -4256,7 +4292,7 @@ def add_recruit_lines(ax, branch_recruit: np.ndarray, failure_strain: float = ma
             linestyle="--",
             linewidth=1.5,
             alpha=0.2,
-            label=f"Branch recruited ({recruit_strains.size})" if idx == 0 else None,
+            label=f"Maxwell activation ({recruit_strains.size})" if idx == 0 else None,
         )
 
 
@@ -4280,36 +4316,41 @@ def add_complete_failure_line(ax, failure_strain: float) -> None:
     ax.set_ylim(ymin, ymax)
 
 
-def plot_fit(path: Path, params: ModelParameters, trace: ExperimentTrace, d_eps: float, fit_target: str) -> None:
-    model = YashSlackMaxwellFractureModel(params)
-    eps_max = failure_check_eps_max(trace, d_eps) if fit_target == "stress" else max(float(np.max(trace.strain)), d_eps)
-    sim = model.simulate_mean_field(trace.strain_rate, eps_max=eps_max, d_eps=d_eps)
-    sim_stress = sim.gamma if fit_target == "gamma" else sim.stress
+def plot_fit_figure(
+    path: Path, params: ModelParameters, trace: ExperimentTrace,
+    d_eps: float, fit_target: str, l_value: int | None = None,
+) -> None:
+    fitted, sim_stress, sim = prediction_arrays(params, trace, d_eps, fit_target)
+    branch_count = 1 + len(params.branches)
+    fit_label = f"Simulation, L={l_value}" if l_value is not None else "Simulation"
+    title = f"L Study Fit, L={l_value}" if l_value is not None else "Model Fit"
     with plt.rc_context({"font.family": "Times New Roman", "font.size": 11, "lines.linewidth": 1.5}):
         fig, ax = plt.subplots(figsize=(12, 5))
-        ax.plot(trace.strain, trace.stress, ".", color="black", markersize=2, markeredgewidth=1.5, alpha=0.55, label="Exp data")
-        ax.plot(
-            sim.strain, sim_stress, "-", color="red", linewidth=1.5,
-            label=f"Simulation ({fit_target})\n{branch_composition_label(params)}",
-        )
+        ax.plot(trace.strain, trace.stress, ".", color="black", markersize=2,
+                markeredgewidth=1.5, alpha=0.55, label="Exp data")
+        ax.plot(sim.strain, sim_stress, color="red", linewidth=1.5,
+                label=f"{fit_label}, {branch_count} branches\n{branch_composition_label(params)}")
         failure_strain = complete_failure_strain(sim)
         add_break_lines(ax, sim.spring_break, sim.branch_break, failure_strain)
         add_recruit_lines(ax, sim.branch_recruit, failure_strain)
         add_complete_failure_line(ax, failure_strain)
-        ax.set_xlabel("Strain")
-        ax.set_ylabel("Stress")
-        ax.set_title("Slack Maxwell Fit")
-        ax.grid(True, alpha=0.3, linewidth=1.5)
-        apply_plot_style(ax)
+        ax.set_xlabel("Engineering strain (-)")
+        ax.set_ylabel("Stress (kPa)")
+        ax.set_title(f"{title}, {branch_count} Branches")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.legend(frameon=False)
         fig.tight_layout()
         fig.savefig(path, dpi=200)
         plt.close(fig)
 
 
-def write_optimizer_result(path: Path, result, names: Sequence[str], trace: ExperimentTrace, fit_target: str) -> None:
-    path.write_text(
-        json.dumps(
-            {
+def plot_fit(path: Path, params: ModelParameters, trace: ExperimentTrace, d_eps: float, fit_target: str) -> None:
+    plot_fit_figure(path, params, trace, d_eps, fit_target)
+
+
+def optimizer_result_record(result, names: Sequence[str], trace: ExperimentTrace, fit_target: str) -> Dict[str, object]:
+    return {
                 "accepted": True,
                 "success": bool(result.success),
                 "message": result.message,
@@ -4329,10 +4370,11 @@ def write_optimizer_result(path: Path, result, names: Sequence[str], trace: Expe
                 "SampleNumber": trace.sample,
                 "strain_rate": trace.strain_rate,
                 "input_processing": trace.input_processing,
-            },
-            indent=2,
-        )
-    )
+    }
+
+
+def write_optimizer_result(path: Path, result, names: Sequence[str], trace: ExperimentTrace, fit_target: str) -> None:
+    write_json_record(path, optimizer_result_record(result, names, trace, fit_target))
 
 
 def fit_failure_row(trace: ExperimentTrace, exc: BaseException, stage: str) -> Dict[str, str]:
@@ -4364,7 +4406,7 @@ def write_fit_failures_csv(path: Path, rows: Sequence[Dict[str, str]]) -> None:
     base_fields = ["Exp", "SampleNumber", "trace_id", "stage", "exception_type", "message"]
     extra_fields = sorted({key for row in rows for key in row}.difference(base_fields))
     fieldnames = base_fields + extra_fields
-    with path.open("w", newline="") as handle:
+    with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
@@ -4399,10 +4441,7 @@ def fit_error_metrics(
     d_eps: float,
     fit_target: str,
 ) -> Dict[str, float | str]:
-    model = YashSlackMaxwellFractureModel(params)
-    sim = model.simulate_mean_field(trace.strain_rate, eps_max=max(float(np.max(trace.strain)), d_eps), d_eps=d_eps)
-    target_stress = sim.gamma if fit_target == "gamma" else sim.stress
-    fitted_stress = np.interp(trace.strain, sim.strain, target_stress)
+    fitted_stress, _, _ = prediction_arrays(params, trace, d_eps, fit_target)
     abs_error = np.abs(fitted_stress - trace.stress)
     peak_stress = max(float(np.nanmax(trace.stress)), 1.0e-12)
     mean_abs_error = float(np.nanmean(abs_error))
@@ -4436,10 +4475,7 @@ def fit_error_profile(
     d_eps: float,
     fit_target: str,
 ) -> Dict[str, object]:
-    model = YashSlackMaxwellFractureModel(params)
-    sim = model.simulate_mean_field(trace.strain_rate, eps_max=max(float(np.max(trace.strain)), d_eps), d_eps=d_eps)
-    target_stress = sim.gamma if fit_target == "gamma" else sim.stress
-    fitted_stress = np.interp(trace.strain, sim.strain, target_stress)
+    fitted_stress, _, _ = prediction_arrays(params, trace, d_eps, fit_target)
     return {
         "Exp": trace.exp,
         "SampleNumber": trace.sample,
@@ -4469,7 +4505,7 @@ def write_dataset_error_summary(path: Path, rows: Sequence[Dict[str, float | str
         "abs_error_at_75pct_peak_stress",
         "percent_error_at_75pct_peak_stress",
     ]
-    with path.open("w", newline="") as handle:
+    with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
         for row in rows:
@@ -4609,8 +4645,8 @@ def plot_single_experiment_error_by_strain(
             alpha=0.8,
             label=exp,
         )
-        ax.set_xlabel("Strain")
-        ax.set_ylabel("Absolute stress error")
+        ax.set_xlabel("Engineering strain (-)")
+        ax.set_ylabel("Absolute stress error (kPa)")
         ax.set_title(f"Stress Error by Strain: {exp}")
         ax.grid(True, alpha=0.3, linewidth=1.5)
         apply_plot_style(ax)
@@ -4634,7 +4670,6 @@ def write_dataset_error_outputs(
             error_profiles,
             present_experiments[0],
         )
-        return
 
     plot_error_boxplot(
         output_dir / "boxplot_mean_abs_error.png",
@@ -5051,7 +5086,7 @@ def params_with_recruitment_strains(
 
 def write_recruitment_strains(path: Path, l_value: int, events: Sequence[Dict[str, float]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="") as handle:
+    with path.open("w", newline="", encoding="utf-8") as handle:
         fieldnames = [
             "L",
             "point_number",
@@ -5176,31 +5211,7 @@ def error_metrics(
 
 
 def plot_fit_like(path: Path, params: ModelParameters, trace, d_eps: float, fit_target: str, l_value: int, branch_count: int) -> None:
-    fitted, sim_stress, sim = prediction_arrays(params, trace, d_eps, fit_target)
-    with plt.rc_context({"font.family": "Times New Roman", "font.size": 11, "lines.linewidth": 1.5}):
-        fig, ax = plt.subplots(figsize=(12, 5))
-        ax.plot(trace.strain, trace.stress, ".", color="black", markersize=2, markeredgewidth=1.5, alpha=0.55, label="Exp data")
-        ax.plot(
-            sim.strain,
-            sim_stress,
-            "-",
-            color="red",
-            linewidth=1.5,
-            label=f"Simulation, L={l_value}, {branch_count} branches\n{branch_composition_label(params)}",
-        )
-        failure_strain = complete_failure_strain(sim)
-        add_break_lines(ax, sim.spring_break, sim.branch_break, failure_strain)
-        add_recruit_lines(ax, sim.branch_recruit, failure_strain)
-        add_complete_failure_line(ax, failure_strain)
-        ax.set_xlabel("Strain")
-        ax.set_ylabel("Stress")
-        ax.set_title(f"L Study Fit, L={l_value}, {branch_count} Branches")
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-        ax.legend(frameon=False)
-        fig.tight_layout()
-        fig.savefig(path, dpi=200)
-        plt.close(fig)
+    plot_fit_figure(path, params, trace, d_eps, fit_target, l_value)
 
 
 def plot_sample_overlay(path: Path, trace, simulations: Dict[int, tuple[np.ndarray, np.ndarray, int, str]]) -> None:
@@ -5214,8 +5225,8 @@ def plot_sample_overlay(path: Path, trace, simulations: Dict[int, tuple[np.ndarr
                 sim_strain, sim_stress, "-", color=color, linewidth=1.5,
                 label=f"L={l_value}, {branch_count} branches\n{composition}",
             )
-        ax.set_xlabel("Strain")
-        ax.set_ylabel("Stress")
+        ax.set_xlabel("Engineering strain (-)")
+        ax.set_ylabel("Stress (kPa)")
         ax.set_title("L Study Overlay")
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
@@ -5236,8 +5247,8 @@ def plot_sample_error_overlay(path: Path, trace, predictions: Dict[int, tuple[np
                 trace.strain, abs_error, "-", color=color, linewidth=1.5,
                 label=f"L={l_value}, {branch_count} branches\n{composition}",
             )
-        ax.set_xlabel("Strain")
-        ax.set_ylabel("Absolute stress error")
+        ax.set_xlabel("Engineering strain (-)")
+        ax.set_ylabel("Absolute stress error (kPa)")
         ax.set_title("L Study Error by Strain")
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
@@ -5251,7 +5262,7 @@ def write_metrics_csv(path: Path, rows: Sequence[Dict[str, float | str]]) -> Non
     if not rows:
         return
     fieldnames = list(rows[0].keys())
-    with path.open("w", newline="") as handle:
+    with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
@@ -5426,6 +5437,14 @@ def main(argv: Iterable[str] | None = None) -> None:
         parser.error(str(exc))
     if args.fit_fracture and args.fit_target != "stress":
         parser.error("--fit-fracture requires --fit-target stress")
+    if not math.isfinite(args.d_eps) or args.d_eps <= 0:
+        parser.error("--d-eps must be finite and positive")
+    if not math.isfinite(args.nucleus_distance_um) or args.nucleus_distance_um <= 0:
+        parser.error("--nucleus-distance-um must be finite and positive")
+    if args.max_nfev < 1:
+        parser.error("--max-nfev must be positive")
+    if args.max_traces is not None and args.max_traces < 1:
+        parser.error("--max-traces must be positive")
     gui_selection = args.csv is None or not arg_was_given(raw_argv, "--output-dir")
     print("Starting event-based fitter.", file=sys.stderr, flush=True)
     if args.csv is None:
@@ -5469,7 +5488,7 @@ def main(argv: Iterable[str] | None = None) -> None:
         selection = {"mode": "explicit_paths", "video_filter_enabled": False, "conditions": {}, "workbook": None}
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    write_selection_audit(args.output_dir, selection, audit, traces)
+    run_record = write_selection_audit(args.output_dir, selection, audit, traces)
     all_rows: List[Dict[str, float | str]] = []
     failure_rows: List[Dict[str, str]] = []
     error_rows_by_l: Dict[int, List[Dict[str, float | str]]] = {value: [] for value in l_values}
@@ -5478,10 +5497,30 @@ def main(argv: Iterable[str] | None = None) -> None:
     print(f"L values: {', '.join(str(value) for value in l_values)}")
     workers = optimizer_worker_count()
     print(f"Optimizer workers: {workers}")
+    run_record["settings"] = {
+        "input_csv": args.csv,
+        "L_values": l_values, "fit_target": args.fit_target, "fit_fracture": fit_fracture,
+        "d_eps": args.d_eps, "max_nfev": args.max_nfev, "min_eval_fraction": min_eval_fraction,
+        "nucleus_distance_um": args.nucleus_distance_um,
+        "zero_stress": not args.no_zero_stress, "clip_to_peak": not args.no_clip_to_peak,
+        "optimizer_workers": workers, "config": args.config,
+    }
+
+    def checkpoint_run() -> None:
+        records = run_record["fits"]
+        run_record["summary"] = {
+            "selected_traces": len(traces), "requested_fits": len(traces) * len(l_values),
+            "accepted": sum(item.get("accepted") is True for item in records),
+            "rejected": sum(item["status"] == "rejected" for item in records),
+            "errors": sum(item["status"] in ("error", "export_error") for item in records),
+        }
+        write_json_record(args.output_dir / "run.json", run_record)
+
+    checkpoint_run()
 
     outer_progress = ProgressBar("All traces", len(traces), True)
     for trace_index, trace in enumerate(traces, start=1):
-        sample_dir = args.output_dir / safe_name(trace.exp) / f"sample_{safe_name(str(trace.sample))}"
+        sample_dir = trace_output_dir(args.output_dir, trace)
         sample_dir.mkdir(parents=True, exist_ok=True)
         sample_rows: List[Dict[str, float | str]] = []
         sample_failure_rows: List[Dict[str, str]] = []
@@ -5499,7 +5538,7 @@ def main(argv: Iterable[str] | None = None) -> None:
             non_slacked_branch_count = max(1, len(break_strains) - recruited_branch_count - 1)
             branch_count = 1 + non_slacked_branch_count + recruited_branch_count
             terminal_break_target_count = max(0, branch_count - len(break_strains))
-            l_dir = sample_dir / f"L_{l_value}_branches_{branch_count}"
+            l_dir = sample_dir if len(l_values) == 1 else sample_dir / f"L_{l_value}"
             l_dir.mkdir(parents=True, exist_ok=True)
             write_recruitment_strains(l_dir / "detected_recruitment_strains.csv", l_value, recruitment_events)
             write_break_strains(l_dir / "detected_break_strains.csv", l_value, break_events)
@@ -5516,20 +5555,39 @@ def main(argv: Iterable[str] | None = None) -> None:
                 "counting_rule": "slack = recruitments; non-slacked = max(1, break targets - slack - spring)",
                 "interpretation": "slack paths represent keratin recruitment; non-slacked paths represent actin-associated response",
             }
-            (l_dir / "branch_counts.json").write_text(json.dumps(branch_counts, indent=2) + "\n")
+            fit_record = {
+                "status": "fitting", "accepted": False,
+                "Exp": trace.exp, "SampleNumber": trace.sample, "trace_id": trace.trace_id,
+                "strain_rate": trace.strain_rate, "fit_target": args.fit_target,
+                "input_processing": trace.input_processing,
+                "branch_counts": branch_counts,
+                "detected_events": {"recruitments": recruitment_events, "breaks": break_events},
+                "simulation_grid": {
+                    "d_eps": args.d_eps,
+                    "eps_max": failure_check_eps_max(trace, args.d_eps) if args.fit_target == "stress" else max(float(np.max(trace.strain)), args.d_eps),
+                },
+            }
+            write_fit_record(l_dir / "fit.json", fit_record)
+            run_entry = {
+                "trace_id": trace.trace_id, "L": l_value, "status": "fitting", "accepted": False,
+                "record": (l_dir / "fit.json").relative_to(args.output_dir).as_posix(),
+            }
+            run_record["fits"].append(run_entry)
+            checkpoint_run()
             print(
                 f"L={l_value}: 1 spring, Actin: {non_slacked_branch_count}, "
                 f"Keratin: {recruited_branch_count}; {len(break_strains)} detected break targets; "
                 f"{branch_count} total breakable paths",
                 flush=True,
             )
-            l_base_params = params_with_recruitment_strains(
-                base_params, recruitment_strains, non_slacked_branch_count
-            )
-            names = branch_fit_parameter_names(branch_count, fit_fracture)
-            validate_fit_names(l_base_params, names)
             start = time.time()
+            fitted_params = None
             try:
+                l_base_params = params_with_recruitment_strains(
+                    base_params, recruitment_strains, non_slacked_branch_count
+                )
+                names = branch_fit_parameter_names(branch_count, fit_fracture)
+                validate_fit_names(l_base_params, names)
                 if l_value == l_values[0]:
                     plot_raw_data(sample_dir / "raw_data_plot.png", trace)
                 result, fitted_params, fitted_values = fit_one_branch_count(
@@ -5547,6 +5605,10 @@ def main(argv: Iterable[str] | None = None) -> None:
                     l_total_break_target=branch_count,
                     l_value=l_value,
                 )
+                fit_record["accepted"] = True
+                fit_record["parameter_file_simulation"] = asdict(fitted_params.simulation)
+                fitted_params.simulation.d_eps = fit_record["simulation_grid"]["d_eps"]
+                fitted_params.simulation.eps_max = fit_record["simulation_grid"]["eps_max"]
                 elapsed = time.time() - start
                 fitted, sim_stress, sim = prediction_arrays(fitted_params, trace, args.d_eps, args.fit_target)
                 row = error_metrics(
@@ -5560,20 +5622,28 @@ def main(argv: Iterable[str] | None = None) -> None:
                     terminal_break_target_count,
                     elapsed,
                 )
-                sample_rows.append(row)
-                all_rows.append(row)
                 composition = branch_composition_label(fitted_params)
-                sample_predictions[l_value] = (fitted, branch_count, composition)
-                sample_simulations[l_value] = (sim.strain, sim_stress, branch_count, composition)
-
-                save_params_to_json(fitted_params, l_dir / "best_params.json")
+                optimizer_record = optimizer_result_record(result, names, trace, args.fit_target)
+                context_fields = {"accepted", "fit_scope", "fit_target", "Exp", "SampleNumber", "strain_rate", "input_processing"}
+                fit_record["optimizer"] = {key: value for key, value in optimizer_record.items() if key not in context_fields}
+                fit_record["metrics"] = row
+                fit_record["accepted"] = True
                 write_summary(l_dir / "fit_summary.csv", names, fitted_values, float(result.cost))
-                write_optimizer_result(l_dir / "optimizer_result.json", result, names, trace, args.fit_target)
                 write_predictions(l_dir / "fit_predictions.csv", fitted_params, trace, args.d_eps, args.fit_target)
                 write_events(l_dir / "events.csv", fitted_params, trace, args.d_eps)
                 plot_fit_like(l_dir / "fit_plot.png", fitted_params, trace, args.d_eps, args.fit_target, l_value, branch_count)
-                error_rows_by_l[l_value].append(fit_error_metrics(fitted_params, trace, args.d_eps, args.fit_target))
-                error_profiles_by_l[l_value].append(fit_error_profile(fitted_params, trace, args.d_eps, args.fit_target))
+                error_row = fit_error_metrics(fitted_params, trace, args.d_eps, args.fit_target)
+                error_profile = fit_error_profile(fitted_params, trace, args.d_eps, args.fit_target)
+                fit_record["stress_error_metrics"] = error_row
+                fit_record["status"] = "accepted"
+                write_fit_record(l_dir / "fit.json", fit_record, fitted_params)
+                sample_rows.append(row)
+                all_rows.append(row)
+                sample_predictions[l_value] = (fitted, branch_count, composition)
+                sample_simulations[l_value] = (sim.strain, sim_stress, branch_count, composition)
+                error_rows_by_l[l_value].append(error_row)
+                error_profiles_by_l[l_value].append(error_profile)
+                run_entry.update(status="accepted", accepted=True)
             except Exception as exc:
                 failure = fit_failure_row(trace, exc, f"L_{l_value}_branches_{branch_count}")
                 failure["L"] = str(l_value)
@@ -5582,37 +5652,48 @@ def main(argv: Iterable[str] | None = None) -> None:
                 failure["non_slacked_branches"] = str(non_slacked_branch_count)
                 failure_rows.append(failure)
                 sample_failure_rows.append(failure)
-                write_fit_failure(l_dir / "fit_failure.json", trace, exc, f"L_{l_value}_branches_{branch_count}")
-                write_fit_failures_csv(l_dir / "fit_failure.csv", [failure])
-                write_fit_failures_csv(sample_dir / "failed_L_optimization_fits.csv", sample_failure_rows)
-                write_fit_failures_csv(args.output_dir / "failed_L_optimization_fits.csv", failure_rows)
+                status = "export_error" if fitted_params is not None else ("rejected" if isinstance(exc, FitQualityError) else "error")
+                fit_record.update(
+                    status=status,
+                    failure={**failure, "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))},
+                )
+                write_fit_record(l_dir / "fit.json", fit_record, fitted_params)
+                run_entry.update(status=status, accepted=fit_record["accepted"])
+                write_fit_failures_csv(args.output_dir / "failed_fits.csv", failure_rows)
                 print(
                     f"FAILED {trace.trace_id}, L={l_value}, branches={branch_count}: {type(exc).__name__}: {exc}. Continuing.",
                     flush=True,
                 )
+            checkpoint_run()
 
-        write_metrics_csv(sample_dir / "L_optimization_errors.csv", sample_rows)
+        if len(l_values) > 1:
+            write_metrics_csv(sample_dir / "L_optimization_errors.csv", sample_rows)
         if sample_predictions:
             plot_sample_overlay(sample_dir / "L_optimization_overlay.png", trace, sample_simulations)
             plot_sample_error_overlay(sample_dir / "L_optimization_error_by_strain.png", trace, sample_predictions)
         outer_progress.update(trace_index, detail=trace.trace_id)
 
     outer_progress.finish(detail="done")
-    write_metrics_csv(args.output_dir / "discretization_error_summary.csv", all_rows)
-    write_metrics_csv(args.output_dir / "L_optimization_error_summary.csv", all_rows)
+    write_metrics_csv(args.output_dir / "study_summary.csv", all_rows)
     if all_rows:
-        write_all_boxplots(args.output_dir, all_rows)
+        if len(l_values) > 1:
+            write_all_boxplots(args.output_dir, all_rows)
+        else:
+            for metric, ylabel, filename in STUDY_METRICS:
+                if metric not in ("mean_absolute_error", "mean_percent_error"):
+                    plot_error_boxplot(args.output_dir / filename, all_rows, metric, ylabel)
     for l_value in l_values:
         # Keep the previous fitter's diagnostics separate when comparing several L values.
-        error_dir = args.output_dir / f"L_{l_value}"
+        error_dir = args.output_dir if len(l_values) == 1 else args.output_dir / f"L_{l_value}"
         if error_rows_by_l[l_value]:
             error_dir.mkdir(parents=True, exist_ok=True)
             write_dataset_error_outputs(error_dir, error_rows_by_l[l_value], error_profiles_by_l[l_value])
-    write_fit_failures_csv(args.output_dir / "failed_discretization_fits.csv", failure_rows)
-    write_fit_failures_csv(args.output_dir / "failed_L_optimization_fits.csv", failure_rows)
-    print(f"Wrote L optimization study outputs under {args.output_dir}")
+    write_fit_failures_csv(args.output_dir / "failed_fits.csv", failure_rows)
+    run_record["status"] = "complete"
+    checkpoint_run()
+    print(f"Wrote fit outputs under {args.output_dir}")
     if failure_rows:
-        print(f"Skipped {len(failure_rows)} failed L optimization fit(s); see {args.output_dir / 'failed_L_optimization_fits.csv'}")
+        print(f"Recorded {len(failure_rows)} rejected or failed fit(s); see {args.output_dir / 'failed_fits.csv'}")
 
 
 if __name__ == "__main__":
