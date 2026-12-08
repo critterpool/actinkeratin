@@ -5,6 +5,5 @@
 !/.gitignore
 !/fitter.py
 !/simulator.py
-!/requirements.txt
 !/README.md
-!/HowToRun.md
+!/how to use.md
